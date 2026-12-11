@@ -65,7 +65,13 @@ jobs:
           os.environ['SDL_VIDEODRIVER'] = 'dummy'
           import numpy, av, pygame, sounddevice
           av.CodecContext.create('h264', 'r'); av.CodecContext.create('hevc', 'r')
+          import importlib, glob
+          for f in sorted(glob.glob(os.path.join(r'$dir\app', '*.py'))):
+              importlib.import_module(os.path.basename(f)[:-3])
           import device, codmpc, home, keymapper, updater, version
+          from editor import Editor
+          class FakePhone: video_size = (1600, 720); alive = False; device_name = 'x'
+          codmpc.App(codmpc.load_config(), codmpc.keymap_full_path('keymaps/codm_mp.json'), FakePhone())
           print('version', version.VERSION, 'data dir', device.DATA_DIR)
           print('adb', device.find_adb(''))
           print('server', device.ensure_server())

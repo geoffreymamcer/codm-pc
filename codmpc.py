@@ -593,7 +593,13 @@ def end_session(phone, player):
         player.close()
 
 
+def _log_crash(exc_type, exc, tb):
+    import traceback
+    log("CRASH:", "".join(traceback.format_exception(exc_type, exc, tb)))
+
+
 def main():
+    sys.excepthook = _log_crash       # no console window: keep crashes in codmpc.log
     ap = argparse.ArgumentParser(description="CODM PC")
     ap.add_argument("command", nargs="?", default="gui", choices=["gui", "play", "wifi"])
     ap.add_argument("--keymap")

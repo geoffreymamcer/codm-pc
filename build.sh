@@ -26,7 +26,7 @@ python3 -m pip install --quiet --no-compile --target "$STAGE/python/Lib/site-pac
   -r requirements.txt
 
 echo "== App files"
-cp codmpc.py device.py keymapper.py audio.py home.py updater.py README.md icon.ico "$STAGE/app/"
+cp ./*.py README.md icon.ico "$STAGE/app/"     # every module: a missing one crashes on Play
 cp -r keymaps "$STAGE/app/"
 sed "s/^VERSION = .*/VERSION = \"$VERSION\"/" version.py > "$STAGE/app/version.py"
 

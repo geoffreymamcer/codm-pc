@@ -367,17 +367,21 @@ class Home:
         pg.quit()
 
     def play_session(self, phone, player, keymap_path):
-        app = App(self.cfg, keymap_path, phone, start_mode=getattr(self, "start_mode", "menu"))
+        app = None
         try:
+            app = App(self.cfg, keymap_path, phone, start_mode=getattr(self, "start_mode", "menu"))
             app.run()
         except Exception as e:  # noqa: BLE001
-            log("ERROR:", e)
+            import traceback
+            log("ERROR:", traceback.format_exc())
             self.error = f"Stopped: {e}"
         finally:
             end_session(phone, player)
             pg.mouse.set_relative_mode(False)
             pg.event.set_grab(False)
             pg.mouse.set_visible(True)
+        if app is None:
+            return
         if app.quit_requested:
             self.running = False      # closing the game window closes the app
         elif phone.error:
