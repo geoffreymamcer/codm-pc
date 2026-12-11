@@ -1,8 +1,9 @@
 name: Build installer
 
+# A new release is made whenever VERSION in version.py changes on main
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -11,17 +12,30 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      is_new: ${{ steps.ver.outputs.is_new }}
     steps:
       - uses: actions/checkout@v4
+      - name: Read version
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=$(python3 -c 'import version; print(version.VERSION)')
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          if gh release view "v$V" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "is_new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_new=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
       - name: Install NSIS
         run: sudo apt-get update -q && sudo apt-get install -y -q nsis
       - name: Build
-        run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF_NAME#v}"; else V=""; fi
-          ./build.sh $V
+        run: ./build.sh "${{ steps.ver.outputs.version }}"
       - uses: actions/upload-artifact@v4
         with:
           name: installer
@@ -62,8 +76,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "smoke test failed" }
 
   release:
-    needs: test-windows
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, test-windows]
+    if: needs.build.outputs.is_new == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -73,6 +87,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" CODM-PC-Setup-*.exe -R "$GITHUB_REPOSITORY" \
-            --title "CODM PC ${GITHUB_REF_NAME#v}" \
+          V="${{ needs.build.outputs.version }}"
+          gh release create "v$V" CODM-PC-Setup-*.exe -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "CODM PC $V" \
             --notes "Download CODM-PC-Setup and run it. Already installed? Click Update in the app."

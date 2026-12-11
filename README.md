@@ -122,7 +122,7 @@ For the sharpest picture, press **F11** for fullscreen. The window title shows t
 
 ## Making a new release (for the developer)
 
-Bump `VERSION` in `version.py`, commit, then push a tag like `v1.0.1`. GitHub Actions builds the installer on Linux, installs and tests it on Windows, and publishes it as a release. Installed apps then show the Update button.
+Bump `VERSION` in `version.py` and push to main. GitHub Actions builds the installer on Linux, installs and tests it on Windows, and publishes it as a release. Installed apps then show the Update button.
 
 ## Files
 
