@@ -1,5 +1,12 @@
 {
-  "name": "CODM MP - Infinix Note 10 Pro",
+  "name": "CODM MP",
+  "format": 3,
+  "apps": [
+    "com.garena.game.codm",
+    "com.activision.callofduty.shooter",
+    "com.vng.codmvn",
+    "com.tencent.tmgp.kr.codm"
+  ],
   "toggle_key": "`",
   "look": {
     "anchor": [
@@ -34,7 +41,8 @@
         0.86,
         0.6
       ],
-      "mode": "hold"
+      "mode": "hold",
+      "size": 0.045
     },
     {
       "name": "ADS",
@@ -43,7 +51,8 @@
         0.95,
         0.47
       ],
-      "mode": "hold"
+      "mode": "hold",
+      "size": 0.045
     },
     {
       "name": "Jump",
@@ -52,7 +61,8 @@
         0.95,
         0.68
       ],
-      "mode": "hold"
+      "mode": "hold",
+      "size": 0.045
     },
     {
       "name": "Crouch",
@@ -61,7 +71,8 @@
         0.86,
         0.88
       ],
-      "mode": "hold"
+      "mode": "hold",
+      "size": 0.045
     },
     {
       "name": "Prone",
@@ -70,7 +81,8 @@
         0.95,
         0.86
       ],
-      "mode": "hold"
+      "mode": "hold",
+      "size": 0.045
     },
     {
       "name": "Reload",
@@ -79,7 +91,8 @@
         0.77,
         0.82
       ],
-      "mode": "tap"
+      "mode": "tap",
+      "size": 0.045
     },
     {
       "name": "Swap weapon",
@@ -88,7 +101,8 @@
         0.62,
         0.9
       ],
-      "mode": "tap"
+      "mode": "tap",
+      "size": 0.045
     },
     {
       "name": "Lethal grenade",
@@ -97,7 +111,8 @@
         0.7,
         0.72
       ],
-      "mode": "hold"
+      "mode": "hold",
+      "size": 0.045
     },
     {
       "name": "Tactical grenade",
@@ -106,7 +121,8 @@
         0.7,
         0.86
       ],
-      "mode": "hold"
+      "mode": "hold",
+      "size": 0.045
     },
     {
       "name": "Operator skill",
@@ -115,7 +131,8 @@
         0.79,
         0.47
       ],
-      "mode": "tap"
+      "mode": "tap",
+      "size": 0.045
     },
     {
       "name": "Scorestreak 1",
@@ -124,7 +141,8 @@
         0.05,
         0.36
       ],
-      "mode": "tap"
+      "mode": "tap",
+      "size": 0.045
     },
     {
       "name": "Scorestreak 2",
@@ -133,7 +151,8 @@
         0.05,
         0.46
       ],
-      "mode": "tap"
+      "mode": "tap",
+      "size": 0.045
     },
     {
       "name": "Scorestreak 3",
@@ -142,7 +161,8 @@
         0.05,
         0.56
       ],
-      "mode": "tap"
+      "mode": "tap",
+      "size": 0.045
     },
     {
       "name": "Melee",
@@ -151,7 +171,8 @@
         0.7,
         0.6
       ],
-      "mode": "tap"
+      "mode": "tap",
+      "size": 0.045
     },
     {
       "name": "Scoreboard",
@@ -160,7 +181,8 @@
         0.3,
         0.04
       ],
-      "mode": "free_mouse"
+      "mode": "free_mouse",
+      "size": 0.045
     },
     {
       "name": "Settings",
@@ -169,8 +191,8 @@
         0.03,
         0.05
       ],
-      "mode": "free_mouse"
+      "mode": "free_mouse",
+      "size": 0.045
     }
-  ],
-  "format": 2
+  ]
 }

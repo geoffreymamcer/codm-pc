@@ -15,6 +15,8 @@ BUTTON_ID_BASE = 10
 DOWN, UP, MOVE = 0, 1, 2
 
 BUTTON_MODES = ("hold", "tap", "free_mouse")
+CODM_APPS = ("com.garena.game.codm", "com.activision.callofduty.shooter",
+             "com.vng.codmvn", "com.tencent.tmgp.kr.codm")
 
 DEFAULT_KEYMAP = {
     "name": "New keymap",
@@ -37,20 +39,30 @@ def load_keymap(path):
         if isinstance(v, dict) and isinstance(merged.get(k), dict):
             merged[k].update(v)
         else:
-            merged[k] = v
+            merged[k] = v          # includes None: "no joystick" / "no aim area"
     if merged.get("format", 1) < 2:
         # v1.1 smoothness fix: older layouts had a small aim area that
         # re-centered all the time, an aim finger that let go after 150 ms,
         # and a joystick reach that could trigger CODM's sprint lock
         lk, js = merged["look"], merged["joystick"]
-        lk["radius"] = max(lk["radius"], 0.42)
-        lk["idle_release_ms"] = max(lk["idle_release_ms"], 1000)
-        js["radius"] = min(js["radius"], 0.08)
-        js["sprint_key"] = ""
+        if lk:
+            lk["radius"] = max(lk["radius"], 0.42)
+            lk["idle_release_ms"] = max(lk["idle_release_ms"], 1000)
+        if js:
+            js["radius"] = min(js["radius"], 0.08)
+            js["sprint_key"] = ""
         merged["format"] = 2
+    if merged["format"] < 3:
+        # v1.2: profiles can switch by themselves for the app on the phone
+        if "apps" not in km and "codm" in merged.get("name", "").lower():
+            merged["apps"] = list(CODM_APPS)
+        merged["format"] = 3
+    merged.setdefault("apps", [])
     for b in merged["buttons"]:
         b.setdefault("mode", "hold")
         b.setdefault("name", b.get("key", "?"))
+        b.setdefault("size", 0.045)
+        b.setdefault("key", "")
     return merged
 
 
@@ -118,7 +130,7 @@ class KeyMapper:
         self.held.add(name)
         result = None
         for i, b in enumerate(self.km["buttons"]):
-            if b.get("key") != name:
+            if not name or b.get("key") != name:
                 continue
             pid = BUTTON_ID_BASE + i
             x, y = self.px(b["pos"])
@@ -148,7 +160,7 @@ class KeyMapper:
     def mouse_motion(self, dx, dy, now=None):
         """Mouse moved while aiming. Motion is queued and fed to the aim
         finger by _flush(), which also handles re-centering the finger."""
-        if not self.size[0] or (dx == 0 and dy == 0):
+        if not self.size[0] or (dx == 0 and dy == 0) or not self.km.get("look"):
             return
         now = time.monotonic() if now is None else now
         lk = self.km["look"]
@@ -171,7 +183,9 @@ class KeyMapper:
         self.look_t = now
 
     def _flush(self, now):
-        lk = self.km["look"]
+        lk = self.km.get("look")
+        if not lk:
+            return
         if self.look_state == "lifted" and now - self.look_t >= lk["recenter_gap_ms"] / 1000.0:
             self._look_press(now)
         if self.look_state == "pressed" and now - self.look_t >= lk["press_settle_ms"] / 1000.0:
@@ -216,8 +230,8 @@ class KeyMapper:
         finger after the mouse has rested for a while."""
         now = time.monotonic() if now is None else now
         self._flush(now)
-        lk = self.km["look"]
-        if (self.look_state in ("down", "lifted") and self.look_pending == [0.0, 0.0]
+        lk = self.km.get("look")
+        if lk and (self.look_state in ("down", "lifted") and self.look_pending == [0.0, 0.0]
                 and now - self.look_last > lk["idle_release_ms"] / 1000.0):
             self._up(self.look_id)
             self.look_state = "idle"
@@ -232,7 +246,9 @@ class KeyMapper:
 
     # ---------------------------------------------------------- joystick
     def _is_stick_key(self, name):
-        js = self.km["joystick"]
+        js = self.km.get("joystick")
+        if not js or not name:
+            return False
         return name in (js["up"], js["down"], js["left"], js["right"], js.get("sprint_key"))
 
     def _update_stick(self):

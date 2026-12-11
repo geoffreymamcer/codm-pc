@@ -13,7 +13,7 @@ import sys
 import time
 
 from device import APP_DIR, DATA_DIR, Adb, DeviceError, Phone, find_adb, log, setup_wifi
-from keymapper import BUTTON_MODES, DOWN, MOVE, UP, KeyMapper, load_keymap, save_keymap
+from keymapper import DOWN, MOVE, UP, KeyMapper, load_keymap, save_keymap
 
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 DEFAULT_CONFIG = {
@@ -40,15 +40,8 @@ MOUSE_NAMES = {1: "mouse_left", 2: "mouse_middle", 3: "mouse_right", 6: "mouse_x
 HELP_LINES = [
     "`  game mode on/off (locks the mouse)",
     "F1 show buttons   F2 edit layout   F3 help   F4 debug",
-    "F5/F6 look speed -/+   F8 phone screen off/on",
+    "F5/F6 look speed -/+   F7 next profile   F8 phone screen off/on",
     "F11 fullscreen   Esc / right click (menu mode) = Back",
-]
-EDIT_HELP = [
-    "EDIT: drag a circle to move it",
-    "N new button at cursor   Enter (on circle) change key",
-    "M (on circle) hold/tap/free_mouse   Del (on circle) delete",
-    "Wheel on joystick/look = size (Shift = sprint ring)",
-    "Ctrl+S save   F2 save and leave edit",
 ]
 
 
@@ -100,16 +93,8 @@ def save_config(cfg):
         json.dump(cfg, f, indent=2)
 
 
-def short(key):
-    table = {"mouse_left": "LMB", "mouse_right": "RMB", "mouse_middle": "MMB",
-             "mouse_x1": "M4", "mouse_x2": "M5", "wheel_up": "WhUp", "wheel_down": "WhDn",
-             "left ctrl": "Ctrl", "left shift": "Shift", "left alt": "Alt",
-             "space": "Space", "escape": "Esc", "tab": "Tab", "return": "Enter"}
-    return table.get(key, key.upper() if len(key) == 1 else key.title())
-
-
 class App:
-    def __init__(self, cfg, keymap_path, phone):
+    def __init__(self, cfg, keymap_path, phone, start_mode="menu"):
         import pygame
         self.pg = pygame
         self.cfg = cfg
@@ -124,8 +109,10 @@ class App:
         self.surface = None
         self.surface_frame = -1
         self.surface_size = (0, 0)
-        self.drag = None              # marker being dragged in edit mode
-        self.wait_key_for = None      # marker waiting for a new key
+        from editor import Editor
+        self.editor = Editor(self)
+        self.current_app = ""         # package in front on the phone
+        self.pending_profile = None   # set by the app watcher thread
         self.passthrough_down = False
         self.dirty_keymap = False
         self.quit_requested = False
@@ -136,6 +123,7 @@ class App:
         self.stats_t = time.monotonic()
         self.stats_prev = (0, 0, 0)
         self.scale_filter = cfg.get("scale_filter", "LANCZOS")
+        self.start_mode = start_mode
 
     # ------------------------------------------------------------ plumbing
     def _send_touch(self, action, pid, x, y):
@@ -177,119 +165,127 @@ class App:
         pg.mouse.set_relative_mode(game)
         pg.event.set_grab(game)
         pg.mouse.set_visible(not game)
+        if mode == "edit":
+            self.editor.sel = None
+            self.editor.binding = None
         self.say({"game": "GAME MODE - press ` to free the mouse",
                   "menu": "Menu mode - mouse clicks are taps",
-                  "edit": "Edit layout - F3 for help"}[mode])
+                  "edit": "Edit layout: click a control to set its key, drag to move"}[mode])
 
     def save(self):
         save_keymap(self.km, self.keymap_path)
         self.dirty_keymap = False
         self.say(f"Saved {os.path.basename(self.keymap_path)}")
 
-    # ------------------------------------------------------------ markers
-    def markers(self):
-        """Everything editable: (kind, index, normalized pos, label, ring radius)."""
-        h = self.video_rect().h
-        js, lk = self.km["joystick"], self.km["look"]
-        out = [("stick", 0, js["center"], "WASD", js["radius"] * h),
-               ("look", 0, lk["anchor"], "LOOK", 18)]
-        for i, b in enumerate(self.km["buttons"]):
-            out.append(("button", i, b["pos"], short(b["key"]), 18))
-        return out
+    # ------------------------------------------------------------ profiles
+    def set_keymap(self, km):
+        self.mapper.release_all()
+        self.km = km
+        self.mapper.km = km
 
-    def marker_at(self, pos):
-        best, best_d = None, 26
-        for m in self.markers():
-            wx, wy = self.to_win(m[2])
-            d = ((wx - pos[0]) ** 2 + (wy - pos[1]) ** 2) ** 0.5
-            if d < best_d:
-                best, best_d = m, d
-        return best
+    def profiles(self):
+        import glob
+        return sorted(glob.glob(os.path.join(DATA_DIR, "keymaps", "*.json")))
 
-    def set_marker_pos(self, m, npos):
-        npos = [round(min(max(npos[0], 0.0), 1.0), 4), round(min(max(npos[1], 0.0), 1.0), 4)]
-        kind, i = m[0], m[1]
-        if kind == "stick":
-            self.km["joystick"]["center"] = npos
-        elif kind == "look":
-            self.km["look"]["anchor"] = npos
-        else:
-            self.km["buttons"][i]["pos"] = npos
+    def switch_profile(self, path, announce=True):
+        if os.path.abspath(path) == os.path.abspath(self.keymap_path):
+            return
+        if self.dirty_keymap:
+            self.save()
+        self.keymap_path = path
+        self.set_keymap(load_keymap(path))
+        self.editor.sel = None
+        self.editor.binding = None
+        self.editor.undo_stack.clear()
+        self.cfg["keymap"] = os.path.relpath(path, DATA_DIR).replace("\\", "/")
+        save_config(self.cfg)
+        if announce:
+            self.say(f"Profile: {self.km.get('name', os.path.basename(path))}")
+
+    def next_profile(self):
+        files = self.profiles()
+        if not files:
+            return
+        cur = os.path.abspath(self.keymap_path)
+        idx = next((i for i, f in enumerate(files) if os.path.abspath(f) == cur), -1)
+        self.switch_profile(files[(idx + 1) % len(files)])
+        self.pending_profile = None     # your pick wins over the app watcher
+
+    def new_profile(self):
+        if self.dirty_keymap:
+            self.save()
+        base = "Profile"
+        n = 1
+        while os.path.exists(os.path.join(DATA_DIR, "keymaps", f"{base.lower()}_{n}.json")):
+            n += 1
+        path = os.path.join(DATA_DIR, "keymaps", f"{base.lower()}_{n}.json")
+        km = json.loads(json.dumps(self.km))     # start from a copy of the current one
+        km["name"] = f"{base} {n}"
+        km["apps"] = []
+        save_keymap(km, path)
+        self.switch_profile(path, announce=False)
+        self.pending_profile = None
+        self.editor.start_rename("profile")
+        self.say("New profile made from this one. Type a name, then Enter.", 4)
+
+    def bind_profile_to_current_app(self):
+        if not self.current_app:
+            self.say("Don't know which app is open on the phone yet")
+            return
+        self.editor.snapshot()
+        apps = self.km.setdefault("apps", [])
+        if self.current_app not in apps:
+            apps.append(self.current_app)
+        # one app belongs to one profile: take it away from the others
+        for f in self.profiles():
+            if os.path.abspath(f) == os.path.abspath(self.keymap_path):
+                continue
+            try:
+                other = load_keymap(f)
+                if self.current_app in other.get("apps", []):
+                    other["apps"].remove(self.current_app)
+                    save_keymap(other, f)
+            except Exception:  # noqa: BLE001
+                pass
         self.dirty_keymap = True
+        self.say(f"This profile now opens by itself for {self.current_app}")
+
+    def clear_profile_apps(self):
+        self.editor.snapshot()
+        self.km["apps"] = []
+        self.dirty_keymap = True
+
+    def _watch_app(self):
+        """Every 2 s: which app is in front on the phone? Switch profile."""
+        import re as _re
+        pat = _re.compile(r"\s([A-Za-z][\w]*(?:\.[\w]+)+)/")
+        last = None
+        while self.phone.alive and self.running:
+            try:
+                out = self.phone.adb.run("shell", "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'",
+                                         check=False, timeout=5)
+                m = pat.search(out)
+                pkg = m.group(1) if m else ""
+                if pkg:
+                    self.current_app = pkg
+                if pkg and pkg != last:
+                    last = pkg
+                    for f in self.profiles():
+                        try:
+                            with open(f, encoding="utf-8") as fh:
+                                apps = json.load(fh).get("apps") or []
+                        except Exception:  # noqa: BLE001
+                            continue
+                        if pkg in apps:
+                            self.pending_profile = f
+                            break
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(2)
 
     # ------------------------------------------------------------ events
     def key_name(self, event):
         return self.pg.key.name(event.key)
-
-    def handle_edit_event(self, e):
-        pg = self.pg
-        if self.wait_key_for is not None:
-            name = None
-            if e.type == pg.KEYDOWN:
-                if e.key == pg.K_ESCAPE:
-                    self.wait_key_for = None
-                    self.say("Cancelled")
-                    return
-                name = self.key_name(e)
-            elif e.type == pg.MOUSEBUTTONDOWN and e.button in MOUSE_NAMES:
-                name = MOUSE_NAMES[e.button]
-            elif e.type == pg.MOUSEWHEEL:
-                name = "wheel_up" if e.y > 0 else "wheel_down"
-            if name:
-                b = self.km["buttons"][self.wait_key_for]
-                b["key"] = name
-                if b.get("name", "").startswith("Button"):
-                    b["name"] = f"Button {short(name)}"
-                self.wait_key_for = None
-                self.dirty_keymap = True
-                self.say(f"{b['name']} -> {short(name)}")
-            return
-
-        mouse = pg.mouse.get_pos()
-        if e.type == pg.MOUSEBUTTONDOWN and e.button == 1:
-            self.drag = self.marker_at(e.pos)
-        elif e.type == pg.MOUSEBUTTONUP and e.button == 1:
-            self.drag = None
-        elif e.type == pg.MOUSEMOTION and self.drag:
-            self.set_marker_pos(self.drag, self.to_norm(e.pos))
-        elif e.type == pg.MOUSEWHEEL:
-            m = self.marker_at(mouse)
-            if m and m[0] in ("stick", "look"):
-                step = 0.01 * (1 if e.y > 0 else -1)
-                if m[0] == "stick":
-                    key = "sprint_radius" if pg.key.get_mods() & pg.KMOD_SHIFT else "radius"
-                    js = self.km["joystick"]
-                    js[key] = round(max(0.03, js[key] + step), 3)
-                    self.say(f"Joystick {key} {js[key]}")
-                else:
-                    lk = self.km["look"]
-                    lk["radius"] = round(max(0.05, lk["radius"] + step), 3)
-                    self.say(f"Look drag room {lk['radius']}")
-                self.dirty_keymap = True
-        elif e.type == pg.KEYDOWN:
-            m = self.marker_at(mouse)
-            if e.key == pg.K_s and e.mod & pg.KMOD_CTRL:
-                self.save()
-            elif e.key == pg.K_n:
-                n = len(self.km["buttons"]) + 1
-                self.km["buttons"].append({"name": f"Button {n}", "key": "?",
-                                           "pos": [0.5, 0.5], "mode": "tap"})
-                idx = len(self.km["buttons"]) - 1
-                self.set_marker_pos(("button", idx), self.to_norm(mouse))
-                self.wait_key_for = idx
-                self.say("Press the key or mouse button for the new button")
-            elif m and m[0] == "button" and e.key in (pg.K_RETURN, pg.K_KP_ENTER):
-                self.wait_key_for = m[1]
-                self.say(f"Press the new key for {self.km['buttons'][m[1]]['name']}")
-            elif m and m[0] == "button" and e.key in (pg.K_DELETE, pg.K_BACKSPACE):
-                b = self.km["buttons"].pop(m[1])
-                self.dirty_keymap = True
-                self.say(f"Deleted {b['name']}")
-            elif m and m[0] == "button" and e.key == pg.K_m:
-                b = self.km["buttons"][m[1]]
-                b["mode"] = BUTTON_MODES[(BUTTON_MODES.index(b["mode"]) + 1) % len(BUTTON_MODES)]
-                self.dirty_keymap = True
-                self.say(f"{b['name']}: {b['mode']}")
 
     def handle_game_event(self, e, motion):
         pg = self.pg
@@ -338,7 +334,7 @@ class App:
         pg = self.pg
         if e.type != pg.KEYDOWN:
             return False
-        if self.wait_key_for is not None:
+        if self.mode == "edit" and self.editor.capturing_keys():
             return False
         name = self.key_name(e)
         if name == self.km.get("toggle_key", "`") and self.mode != "edit":
@@ -351,7 +347,7 @@ class App:
             self.show_debug = not self.show_debug
         elif e.key == pg.K_F3:
             self.show_help = not self.show_help
-        elif e.key in (pg.K_F5, pg.K_F6):
+        elif e.key in (pg.K_F5, pg.K_F6) and self.km.get("look"):
             lk = self.km["look"]
             f = 1.1 if e.key == pg.K_F6 else 1 / 1.1
             lk["sens_x"] = round(lk["sens_x"] * f, 3)
@@ -362,6 +358,8 @@ class App:
             self.screen_on = not getattr(self, "screen_on", True)
             self.phone.set_screen_power(self.screen_on)
             self.say("Phone screen " + ("on" if self.screen_on else "off (still mirroring)"))
+        elif e.key == pg.K_F7 and self.mode != "edit":
+            self.next_profile()
         elif e.key == pg.K_F11:
             pg.display.toggle_fullscreen()
         elif e.key == pg.K_ESCAPE and self.mode == "menu":
@@ -387,9 +385,10 @@ class App:
             wx, wy = r.x + x / vw * r.w, r.y + y / vh * r.h
             col = (255, 80, 80) if pid in (1, 3) else (80, 160, 255) if pid == 2 else (255, 255, 255)
             pg.draw.circle(self.screen, col, (int(wx), int(wy)), 9, 3)
-        lk = self.km["look"]
-        ax, ay = self.to_win(lk["anchor"])
-        pg.draw.circle(self.screen, (255, 80, 80), (int(ax), int(ay)), int(lk["radius"] * r.h), 1)
+        lk = self.km.get("look")
+        if lk:
+            ax, ay = self.to_win(lk["anchor"])
+            pg.draw.circle(self.screen, (255, 80, 80), (int(ax), int(ay)), int(lk["radius"] * r.h), 1)
         self.text(f"aim: {self.mapper.look_state}   keys: {' '.join(sorted(self.mapper.held)) or '-'}",
                   (10, self.screen.get_height() - 80), small=True)
 
@@ -416,48 +415,26 @@ class App:
             self.text("Waiting for video...", (20, 20))
 
         if self.mode == "edit" or self.show_overlay:
-            self.draw_markers()
+            overlay = pg.Surface(scr.get_size(), pg.SRCALPHA)
+            self.editor.draw(overlay, view_only=self.mode != "edit")
+            scr.blit(overlay, (0, 0))
         if self.show_debug:
             self.draw_debug()
         lines = []
-        if self.show_help:
-            lines = EDIT_HELP if self.mode == "edit" else HELP_LINES
+        if self.show_help and self.mode != "edit":
+            lines = HELP_LINES
         y = 8
         for line in lines:
             self.text(line, (10, y), small=True)
             y += 18
         badge = {"game": ("GAME", (60, 200, 90)), "menu": ("MENU", (200, 200, 60)),
                  "edit": ("EDIT", (230, 120, 60))}[self.mode]
-        self.text(badge[0], (scr.get_width() - 70, 8), color=badge[1])
+        if self.mode != "edit":
+            self.text(badge[0], (scr.get_width() - 70, 8), color=badge[1])
         msg, until = self.toast
         if msg and time.monotonic() < until:
             self.text(msg, (10, scr.get_height() - 30))
         pg.display.flip()
-
-    def draw_markers(self):
-        pg = self.pg
-        overlay = pg.Surface(self.screen.get_size(), pg.SRCALPHA)
-        h = self.video_rect().h
-        js = self.km["joystick"]
-        for kind, i, npos, label, ring in self.markers():
-            x, y = map(int, self.to_win(npos))
-            col = {"stick": (80, 160, 255), "look": (255, 90, 90), "button": (255, 255, 255)}[kind]
-            if kind == "stick":
-                pg.draw.circle(overlay, (*col, 60), (x, y), int(ring), 2)
-                pg.draw.circle(overlay, (*col, 40), (x, y), int(js["sprint_radius"] * h), 1)
-            if kind == "look":
-                pg.draw.circle(overlay, (*col, 50), (x, y), int(self.km["look"]["radius"] * h), 1)
-            pg.draw.circle(overlay, (0, 0, 0, 140), (x, y), 18)
-            pg.draw.circle(overlay, (*col, 220), (x, y), 18, 2)
-            if kind == "button" and self.mode == "edit":
-                b = self.km["buttons"][i]
-                sub = b["name"] + ("" if b["mode"] == "hold" else f" ({b['mode']})")
-                self.text(sub, (x - 40, y + 20), small=True, surf=overlay)
-            self.text(label, (x, y), small=True, center=True, surf=overlay)
-        if self.wait_key_for is not None:
-            self.text("Press a key or mouse button... (Esc cancels)",
-                      (self.screen.get_width() // 2, 40), center=True, surf=overlay)
-        self.screen.blit(overlay, (0, 0))
 
     def text(self, s, pos, small=False, color=(255, 255, 255), center=False, surf=None):
         font = self.font_small if small else self.font
@@ -521,6 +498,10 @@ class App:
 
         clock = pg.time.Clock()
         self.running = True
+        import threading
+        threading.Thread(target=self._watch_app, daemon=True).start()
+        if self.start_mode == "edit":
+            self.set_mode("edit")
         last_draw = 0.0
         last_frame = -1
         last_resync = 0.0
@@ -538,11 +519,14 @@ class App:
                 elif self.mode == "game":
                     self.handle_game_event(e, motion)
                 elif self.mode == "edit":
-                    self.handle_edit_event(e)
+                    self.editor.handle(e)
                 else:
                     self.handle_menu_event(e)
             if self.phone.video_size[0] and self.phone.video_size != self.window_video_size:
                 self.fit_window()
+            if self.pending_profile and self.mode != "edit":
+                self.switch_profile(self.pending_profile)
+                self.pending_profile = None
             now = time.monotonic()
             if self.mode == "game":
                 self.mapper.set_size(*self.phone.video_size)

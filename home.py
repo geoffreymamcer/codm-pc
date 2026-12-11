@@ -115,9 +115,13 @@ class Home:
     def phone_ready(self):
         return any(d[1] == "device" for d in self.devices)
 
-    def play(self):
+    def edit_layout(self):
+        self.play(start_mode="edit")
+
+    def play(self, start_mode="menu"):
         if self.busy or not self.adb:
             return
+        self.start_mode = start_mode
         self.error = ""
         self.busy = "Connecting to your phone..."
 
@@ -193,8 +197,16 @@ class Home:
             ("Video codec", "H.265 (sharper)" if c["codec"] == "h265" else "H.264 (works everywhere)", "codec"),
             ("Game sound", SOUND[snd][0], "sound"),
             ("Phone screen while playing", "Off (saves battery)" if c["screen_off_on_start"] else "On", "screen"),
-            ("Button layout", os.path.basename(c["keymap"]).replace(".json", ""), "keymap"),
+            ("Button layout (profile)", self.profile_name(c["keymap"]), "keymap"),
         ]
+
+    def profile_name(self, rel):
+        try:
+            import json
+            with open(os.path.join(DATA_DIR, rel), encoding="utf-8") as f:
+                return json.load(f).get("name") or os.path.basename(rel)
+        except Exception:  # noqa: BLE001
+            return os.path.basename(rel).replace(".json", "")
 
     def cycle(self, key):
         c = self.cfg
@@ -221,9 +233,10 @@ class Home:
     def layout(self):
         w, h = self.screen.get_size()
         u = self.u
-        self.play_btn.rect = pg.Rect(int(40 * u), int(150 * u), int(260 * u), int(64 * u))
-        self.wifi_btn.rect = pg.Rect(int(316 * u), int(150 * u), int(200 * u), int(64 * u))
-        self.folder_btn.rect = pg.Rect(int(532 * u), int(150 * u), int(200 * u), int(64 * u))
+        self.play_btn.rect = pg.Rect(int(40 * u), int(150 * u), int(230 * u), int(64 * u))
+        self.edit_btn.rect = pg.Rect(int(282 * u), int(150 * u), int(180 * u), int(64 * u))
+        self.wifi_btn.rect = pg.Rect(int(474 * u), int(150 * u), int(180 * u), int(64 * u))
+        self.folder_btn.rect = pg.Rect(int(666 * u), int(150 * u), int(194 * u), int(64 * u))
         self.update_btn.rect = pg.Rect(w - int(240 * u), int(36 * u), int(200 * u), int(44 * u))
         self.rows = []
         y = int(260 * u)
@@ -257,10 +270,11 @@ class Home:
         s.blit(self.f_med.render(self.status, True, TEXT), (int(64 * u), int(110 * u)))
 
         self.play_btn.enabled = ok and not self.busy
+        self.edit_btn.enabled = ok and not self.busy
         self.wifi_btn.enabled = not self.busy and any(
             d[1] == "device" and ":" not in d[0] for d in self.devices)
         self.layout()
-        for b in (self.play_btn, self.wifi_btn, self.folder_btn):
+        for b in (self.play_btn, self.edit_btn, self.wifi_btn, self.folder_btn):
             self.draw_button(b)
 
         upd = self.f_small.render(self.update_text, True, MUTED)
@@ -285,7 +299,7 @@ class Home:
         elif self.error:
             s.blit(self.f_med.render(self.error[:110], True, RED), (int(40 * u), y))
         else:
-            tip = "In game: ` = lock mouse and play,  F2 = move buttons,  F3 = help"
+            tip = "In game: ` = lock mouse,  F2 = edit layout,  F7 = next profile,  F3 = help"
             s.blit(self.f_small.render(tip, True, MUTED), (int(40 * u), y))
 
         log_top = y + int(34 * u)
@@ -319,8 +333,9 @@ class Home:
         enable_dpi_awareness()
         pg.init()
         self.play_btn = Button("PLAY", self.play, primary=True)
+        self.edit_btn = Button("Edit layout", self.edit_layout)
         self.wifi_btn = Button("Set up Wi-Fi", self.wifi)
-        self.folder_btn = Button("Open settings folder", self.open_folder)
+        self.folder_btn = Button("Settings folder", self.open_folder)
         self.update_btn = Button("Update", self.do_update)
         self.open_window()
         self._bg(self._scan_loop)
@@ -331,7 +346,8 @@ class Home:
                 if e.type == pg.QUIT:
                     self.running = False
                 elif e.type == pg.MOUSEBUTTONDOWN and e.button == 1:
-                    for b in (self.play_btn, self.wifi_btn, self.folder_btn, self.update_btn):
+                    for b in (self.play_btn, self.edit_btn, self.wifi_btn, self.folder_btn,
+                              self.update_btn):
                         if b.enabled and b.rect.collidepoint(e.pos):
                             b.action()
                             break
@@ -351,7 +367,7 @@ class Home:
         pg.quit()
 
     def play_session(self, phone, player, keymap_path):
-        app = App(self.cfg, keymap_path, phone)
+        app = App(self.cfg, keymap_path, phone, start_mode=getattr(self, "start_mode", "menu"))
         try:
             app.run()
         except Exception as e:  # noqa: BLE001

@@ -39,6 +39,7 @@ App keys, in any mode:
 |---|---|
 | F1 | Show the button circles over the game |
 | F2 | Layout editor (press again to save and leave) |
+| F7 | Next profile |
 | F3 | Show or hide help |
 | F4 | Debug overlay: video and input rates, where each finger is touching, which keys the app thinks are held |
 | F5 / F6 | Look speed down / up (saved right away) |
@@ -46,21 +47,22 @@ App keys, in any mode:
 | F11 | Fullscreen |
 | Esc in MENU mode | Back on the phone (close the window to quit) |
 
-## Fixing button positions (do this once)
+## Making your own layout (layout editor)
 
-The positions are a guess at CODM's default MP HUD, so some will miss.
+Open it with **Edit layout** on the home window, or **F2** while playing. Your phone's live screen stays in the background.
 
-1. Get into a Practice match so the HUD is visible, then press **F2**.
-2. **Drag** each circle onto the matching CODM button.
-3. Hover a circle and press:
-   - **Enter**, then any key or mouse button, to rebind it
-   - **M** to switch between `hold` (press and hold), `tap` (one quick tap) and `free_mouse` (tap, then give the mouse back)
-   - **Delete** to remove it
-4. Press **N** to add a new button where the mouse is, then press its key.
-5. **Scroll** over WASD to resize the joystick, or Shift + scroll for the sprint ring. Scroll over LOOK to change how far the aim finger drags before it re-centers.
-6. **F2** again saves to `keymaps\codm_mp.json`.
+- **Add:** use the toolbar: **+ Tap** (one quick tap), **+ Hold** (held while the key is down), **+ Joystick** (WASD movement), **+ Aim area** (mouse look), **+ Free mouse** (taps, then gives you the mouse back, for scoreboard or menus).
+- **Set a key:** click a control, then press any key or mouse button, including side buttons and the scroll wheel. For **Left mouse**, click the same control a second time. Clicking the joystick asks for Up, Left, Down, Right one after another.
+- **Move:** drag it.
+- **Resize:** drag the small orange square at its corner, or scroll over it. For the joystick, the size is how far it pushes. For the aim area, it's how far the finger drags before re-centering. For buttons it's just how big it looks, because the tap always lands in the middle.
+- **Delete:** select it and press **Delete** (or the toolbar button). **Ctrl+Z** undoes. The side panel lets you rename it and switch between Tap, Hold and Free mouse.
+- **Save**, then **Done**. It also saves when you leave.
 
-Put the **LOOK** circle on an empty part of the right side of the screen, away from buttons.
+### Profiles per app
+
+- **New profile** copies the current layout so you can change it, for example for BR. Type its name and press Enter.
+- With no control selected, the side panel shows the profile. **Use for (app)** links it to the app open on the phone right now, and the app switches to that profile by itself whenever you open that app. The CODM profile is already linked to CODM.
+- **F7** while playing, or **Button layout** on the home window, switches profiles by hand, for example between MP and BR inside the same CODM app.
 
 ## Playing over Wi-Fi
 
@@ -102,7 +104,7 @@ Most settings are on the home window. The rest are in `config.json`, which **Ope
 
 ## Smooth aim and movement
 
-- The aim finger has a big drag area (the red ring with F4). When it reaches the edge, it lifts and presses again at the center, with a one-frame pause so CODM doesn't lose or jump the motion. If aim still catches during long turns, make the ring bigger (F2, scroll over LOOK).
+- The aim finger has a big drag area (the red ring with F4). When it reaches the edge, it lifts and presses again at the center, with a one-frame pause so CODM doesn't lose or jump the motion. If aim still catches during long turns, make the aim area bigger (F2, drag its corner).
 - WASD stays inside the joystick ring, so it never triggers CODM's sprint lock. For sprinting, turn on CODM's own **Auto sprint**, or set `sprint_key` (for example `"left shift"`) in your keymap file. Note that CODM's sprint lock keeps running until you pull back.
 - If something feels stuck, press F4: it shows exactly which keys and fingers are down.
 
