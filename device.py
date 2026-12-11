@@ -11,6 +11,7 @@ import io
 import os
 import platform
 import random
+import select
 import shutil
 import socket
 import struct
@@ -227,6 +228,11 @@ class Phone:
         self.device_name = ""
         self.video_size = (0, 0)      # size the server encodes at; touches must use it
         self.latest_frame = None      # av.VideoFrame
+        self.latest_rgb = None        # ((w, h), bytes) already sized for the window
+        self.target_size = (0, 0)     # window video area, set by the UI
+        self.scale_filter = "LANCZOS"
+        self.decoded = 0
+        self.skipped = 0
         self.frame_id = 0
         self.alive = False
         self.error = None
@@ -356,9 +362,23 @@ class Phone:
                     frames = decoder.decode(packet)
                 except av.error.InvalidDataError:
                     continue
-                for frame in frames:
-                    self.latest_frame = frame
-                    self.frame_id += 1
+                if not frames:
+                    continue
+                frame = frames[-1]
+                self.latest_frame = frame
+                self.decoded += 1
+                # Resize here, on the video thread, so the input loop never
+                # waits on it. If more video is already waiting, skip this
+                # frame: showing the newest one keeps the delay low.
+                if select.select([self.video_sock], [], [], 0)[0]:
+                    self.skipped += 1
+                    continue
+                tw, th = self.target_size
+                if tw > 0 and th > 0:
+                    rgb = frame.reformat(width=tw, height=th, format="rgb24",
+                                         interpolation=self.scale_filter).to_ndarray()
+                    self.latest_rgb = ((tw, th), rgb.tobytes())
+                self.frame_id += 1
         except Exception as e:  # noqa: BLE001
             if self.alive:
                 self.error = str(e)

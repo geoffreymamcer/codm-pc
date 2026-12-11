@@ -23,7 +23,6 @@ The home window has your settings (picture quality, codec, sound, phone screen, 
 | Key | Action |
 |---|---|
 | W A S D | Move |
-| Shift + W | Sprint (pushes the joystick further) |
 | Mouse | Look and aim |
 | Left click / Right click | Fire / Aim down sights |
 | Space / C / Ctrl | Jump / Crouch / Prone |
@@ -41,6 +40,7 @@ App keys, in any mode:
 | F1 | Show the button circles over the game |
 | F2 | Layout editor (press again to save and leave) |
 | F3 | Show or hide help |
+| F4 | Debug overlay: video and input rates, where each finger is touching, which keys the app thinks are held |
 | F5 / F6 | Look speed down / up (saved right away) |
 | F8 | Turn the phone's own screen off to save battery (mirroring keeps working) |
 | F11 | Fullscreen |
@@ -99,6 +99,12 @@ Most settings are on the home window. The rest are in `config.json`, which **Ope
 | `keymap` | Which keymap file to load. Copy `codm_mp.json` to make others, such as one for BR. |
 | `screen_off_on_start` | `true` turns the phone screen off when the app starts. |
 | `codec_options` | Advanced. Try `latency:int=0` for lower delay on some phones. |
+
+## Smooth aim and movement
+
+- The aim finger has a big drag area (the red ring with F4). When it reaches the edge, it lifts and presses again at the center, with a one-frame pause so CODM doesn't lose or jump the motion. If aim still catches during long turns, make the ring bigger (F2, scroll over LOOK).
+- WASD stays inside the joystick ring, so it never triggers CODM's sprint lock. For sprinting, turn on CODM's own **Auto sprint**, or set `sprint_key` (for example `"left shift"`) in your keymap file. Note that CODM's sprint lock keeps running until you pull back.
+- If something feels stuck, press F4: it shows exactly which keys and fingers are down.
 
 ## Picture quality
 

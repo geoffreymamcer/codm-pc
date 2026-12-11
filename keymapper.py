@@ -9,6 +9,7 @@ import math
 import time
 
 LOOK_ID = 1
+LOOK_ID_B = 3
 STICK_ID = 2
 BUTTON_ID_BASE = 10
 DOWN, UP, MOVE = 0, 1, 2
@@ -18,11 +19,12 @@ BUTTON_MODES = ("hold", "tap", "free_mouse")
 DEFAULT_KEYMAP = {
     "name": "New keymap",
     "toggle_key": "`",
-    "look": {"anchor": [0.62, 0.40], "sens_x": 1.0, "sens_y": 1.0,
-             "radius": 0.30, "idle_release_ms": 150},
-    "joystick": {"center": [0.14, 0.72], "radius": 0.12,
+    "look": {"anchor": [0.62, 0.45], "sens_x": 1.0, "sens_y": 1.0,
+             "radius": 0.42, "idle_release_ms": 1000,
+             "recenter_gap_ms": 20, "press_settle_ms": 17},
+    "joystick": {"center": [0.14, 0.72], "radius": 0.08,
                  "up": "w", "left": "a", "down": "s", "right": "d",
-                 "sprint_key": "left shift", "sprint_radius": 0.22},
+                 "sprint_key": "", "sprint_radius": 0.16},
     "buttons": [],
 }
 
@@ -36,6 +38,16 @@ def load_keymap(path):
             merged[k].update(v)
         else:
             merged[k] = v
+    if merged.get("format", 1) < 2:
+        # v1.1 smoothness fix: older layouts had a small aim area that
+        # re-centered all the time, an aim finger that let go after 150 ms,
+        # and a joystick reach that could trigger CODM's sprint lock
+        lk, js = merged["look"], merged["joystick"]
+        lk["radius"] = max(lk["radius"], 0.42)
+        lk["idle_release_ms"] = max(lk["idle_release_ms"], 1000)
+        js["radius"] = min(js["radius"], 0.08)
+        js["sprint_key"] = ""
+        merged["format"] = 2
     for b in merged["buttons"]:
         b.setdefault("mode", "hold")
         b.setdefault("name", b.get("key", "?"))
@@ -57,6 +69,10 @@ class KeyMapper:
         self.active = {}           # pointer id -> (x, y) currently down
         self.look_pos = None
         self.look_last = 0.0
+        self.look_state = "idle"       # idle | pressed | down | lifted
+        self.look_t = 0.0
+        self.look_id = LOOK_ID
+        self.look_pending = [0.0, 0.0]
         self.stick_down = False
 
     # ---------------------------------------------------------- helpers
@@ -90,6 +106,8 @@ class KeyMapper:
             self._up(pid)
         self.held.clear()
         self.look_pos = None
+        self.look_state = "idle"
+        self.look_pending = [0.0, 0.0]
         self.stick_down = False
 
     # ---------------------------------------------------------- input
@@ -128,40 +146,89 @@ class KeyMapper:
             self._update_stick()
 
     def mouse_motion(self, dx, dy, now=None):
+        """Mouse moved while aiming. Motion is queued and fed to the aim
+        finger by _flush(), which also handles re-centering the finger."""
         if not self.size[0] or (dx == 0 and dy == 0):
             return
         now = time.monotonic() if now is None else now
         lk = self.km["look"]
+        scale = self.size[1] / 1080.0         # same feel at any mirror size
+        self.look_pending[0] += dx * lk["sens_x"] * scale
+        self.look_pending[1] += dy * lk["sens_y"] * scale
+        self.look_last = now
+        if self.look_state == "idle":
+            self._look_press(now)
+        self._flush(now)
+
+    def _look_press(self, now):
+        # alternate between two finger ids so the game never sees one finger
+        # "jump" from the edge back to the center
+        self.look_id = LOOK_ID_B if self.look_id == LOOK_ID else LOOK_ID
+        ax, ay = self.px(self.km["look"]["anchor"])
+        self.look_pos = (ax, ay)
+        self._down(self.look_id, ax, ay)
+        self.look_state = "pressed"
+        self.look_t = now
+
+    def _flush(self, now):
+        lk = self.km["look"]
+        if self.look_state == "lifted" and now - self.look_t >= lk["recenter_gap_ms"] / 1000.0:
+            self._look_press(now)
+        if self.look_state == "pressed" and now - self.look_t >= lk["press_settle_ms"] / 1000.0:
+            # the game reads a new touch on its next frame; moving before
+            # that would be swallowed, so we waited one frame
+            self.look_state = "down"
+        if self.look_state != "down":
+            return
+        px_, py_ = self.look_pending
+        if px_ == 0 and py_ == 0:
+            return
         w, h = self.size
-        scale = h / 1080.0                    # same feel at any mirror size
-        mx = dx * lk["sens_x"] * scale
-        my = dy * lk["sens_y"] * scale
         ax, ay = self.px(lk["anchor"])
         limit = lk["radius"] * h
-        # a fast flick can be longer than the finger's room: split it up
-        steps = max(1, math.ceil(math.hypot(mx, my) / (limit * 0.8)))
-        sx, sy = mx / steps, my / steps
-        for _ in range(steps):
-            if self.look_pos is None:
-                self.look_pos = (ax, ay)
-                self._down(LOOK_ID, ax, ay)
-            nx, ny = self.look_pos[0] + sx, self.look_pos[1] + sy
-            if math.hypot(nx - ax, ny - ay) > limit or not (0 < nx < w - 1 and 0 < ny < h - 1):
-                # finger ran out of room: lift it and put it back at the anchor
-                self._up(LOOK_ID)
-                self._down(LOOK_ID, ax, ay)
-                nx, ny = ax + sx, ay + sy
+        x0, y0 = self.look_pos
+        nx, ny = x0 + px_, y0 + py_
+        inside = math.hypot(nx - ax, ny - ay) <= limit and 1 < nx < w - 2 and 1 < ny < h - 2
+        if inside:
+            self.look_pending = [0.0, 0.0]
             self.look_pos = (nx, ny)
-            self._move(LOOK_ID, nx, ny)
-        self.look_last = now
+            self._move(self.look_id, nx, ny)
+            return
+        # go as far as the room allows, then lift and re-center
+        lo, hi = 0.0, 1.0                       # binary search for the edge
+        for _ in range(16):
+            mid = (lo + hi) / 2
+            tx, ty = x0 + px_ * mid, y0 + py_ * mid
+            if math.hypot(tx - ax, ty - ay) <= limit and 1 < tx < w - 2 and 1 < ty < h - 2:
+                lo = mid
+            else:
+                hi = mid
+        tx, ty = x0 + px_ * lo, y0 + py_ * lo
+        if lo > 0:
+            self._move(self.look_id, tx, ty)
+        self.look_pending = [px_ * (1 - lo), py_ * (1 - lo)]
+        self._up(self.look_id)
+        self.look_state = "lifted"
+        self.look_t = now
 
     def tick(self, now=None):
-        """Call every frame. Lifts the look finger after the mouse rests."""
+        """Call often (every loop). Drives re-centering and lifts the aim
+        finger after the mouse has rested for a while."""
         now = time.monotonic() if now is None else now
+        self._flush(now)
         lk = self.km["look"]
-        if self.look_pos is not None and now - self.look_last > lk["idle_release_ms"] / 1000.0:
-            self._up(LOOK_ID)
+        if (self.look_state in ("down", "lifted") and self.look_pending == [0.0, 0.0]
+                and now - self.look_last > lk["idle_release_ms"] / 1000.0):
+            self._up(self.look_id)
+            self.look_state = "idle"
             self.look_pos = None
+
+    def resync(self, still_pressed):
+        """Release keys the PC says are no longer down (a lost key-up would
+        otherwise leave a button or the joystick stuck)."""
+        for name in list(self.held):
+            if not name.startswith(("mouse_", "wheel_")) and not still_pressed(name):
+                self.key_up(name)
 
     # ---------------------------------------------------------- joystick
     def _is_stick_key(self, name):

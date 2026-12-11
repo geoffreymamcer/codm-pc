@@ -4,25 +4,27 @@
   "look": {
     "anchor": [
       0.62,
-      0.38
+      0.45
     ],
     "sens_x": 1.0,
     "sens_y": 1.0,
-    "radius": 0.3,
-    "idle_release_ms": 150
+    "radius": 0.42,
+    "idle_release_ms": 1000,
+    "recenter_gap_ms": 20,
+    "press_settle_ms": 17
   },
   "joystick": {
     "center": [
       0.14,
       0.72
     ],
-    "radius": 0.12,
+    "radius": 0.08,
     "up": "w",
     "left": "a",
     "down": "s",
     "right": "d",
-    "sprint_key": "left shift",
-    "sprint_radius": 0.22
+    "sprint_key": "",
+    "sprint_radius": 0.16
   },
   "buttons": [
     {
@@ -169,5 +171,6 @@
       ],
       "mode": "free_mouse"
     }
-  ]
+  ],
+  "format": 2
 }

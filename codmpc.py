@@ -39,7 +39,7 @@ MOUSE_NAMES = {1: "mouse_left", 2: "mouse_middle", 3: "mouse_right", 6: "mouse_x
 
 HELP_LINES = [
     "`  game mode on/off (locks the mouse)",
-    "F1 show buttons   F2 edit layout   F3 help",
+    "F1 show buttons   F2 edit layout   F3 help   F4 debug",
     "F5/F6 look speed -/+   F8 phone screen off/on",
     "F11 fullscreen   Esc / right click (menu mode) = Back",
 ]
@@ -129,6 +129,12 @@ class App:
         self.passthrough_down = False
         self.dirty_keymap = False
         self.quit_requested = False
+        self.show_debug = False
+        self.shown = 0
+        self.loops = 0
+        self.stats = ""
+        self.stats_t = time.monotonic()
+        self.stats_prev = (0, 0, 0)
         self.scale_filter = cfg.get("scale_filter", "LANCZOS")
 
     # ------------------------------------------------------------ plumbing
@@ -341,6 +347,8 @@ class App:
             self.show_overlay = not self.show_overlay
         elif e.key == pg.K_F2:
             self.set_mode("menu" if self.mode == "edit" else "edit")
+        elif e.key == pg.K_F4:
+            self.show_debug = not self.show_debug
         elif e.key == pg.K_F3:
             self.show_help = not self.show_help
         elif e.key in (pg.K_F5, pg.K_F6):
@@ -362,26 +370,55 @@ class App:
             return False
         return True
 
+    def key_still_down(self, name):
+        try:
+            return self.pg.key.get_pressed()[self.pg.key.key_code(name)]
+        except Exception:  # noqa: BLE001  (unknown name: trust the events)
+            return True
+
+    def draw_debug(self):
+        pg = self.pg
+        self.text(self.stats or "measuring...", (10, self.screen.get_height() - 56), small=True)
+        vw, vh = self.phone.video_size
+        if not vw:
+            return
+        r = self.video_rect()
+        for pid, (x, y) in list(self.mapper.active.items()):
+            wx, wy = r.x + x / vw * r.w, r.y + y / vh * r.h
+            col = (255, 80, 80) if pid in (1, 3) else (80, 160, 255) if pid == 2 else (255, 255, 255)
+            pg.draw.circle(self.screen, col, (int(wx), int(wy)), 9, 3)
+        lk = self.km["look"]
+        ax, ay = self.to_win(lk["anchor"])
+        pg.draw.circle(self.screen, (255, 80, 80), (int(ax), int(ay)), int(lk["radius"] * r.h), 1)
+        self.text(f"aim: {self.mapper.look_state}   keys: {' '.join(sorted(self.mapper.held)) or '-'}",
+                  (10, self.screen.get_height() - 80), small=True)
+
     # ------------------------------------------------------------ drawing
     def draw(self):
         pg = self.pg
         scr = self.screen
         scr.fill((12, 12, 16))
         r = self.video_rect()
-        frame = self.phone.latest_frame
-        if frame is not None and r.w > 0 and r.h > 0:
-            if self.surface_frame != self.phone.frame_id or self.surface_size != r.size:
-                rgb = frame.reformat(width=r.w, height=r.h, format="rgb24",
-                                     interpolation=self.scale_filter).to_ndarray()
-                self.surface = pg.image.frombuffer(rgb.tobytes(), (r.w, r.h), "RGB")
+        self.phone.target_size = r.size
+        self.phone.scale_filter = self.scale_filter
+        ready = self.phone.latest_rgb
+        if ready is not None and self.surface_frame != self.phone.frame_id:
+            size, data = ready
+            if size == r.size:
+                self.surface = pg.image.frombuffer(data, size, "RGB")
                 self.surface_frame = self.phone.frame_id
-                self.surface_size = r.size
+                self.shown += 1
+        if self.surface is not None:
+            if self.surface.get_size() != r.size:      # window just resized
+                self.surface = pg.transform.smoothscale(self.surface, r.size)
             scr.blit(self.surface, r.topleft)
         else:
             self.text("Waiting for video...", (20, 20))
 
         if self.mode == "edit" or self.show_overlay:
             self.draw_markers()
+        if self.show_debug:
+            self.draw_debug()
         lines = []
         if self.show_help:
             lines = EDIT_HELP if self.mode == "edit" else HELP_LINES
@@ -486,6 +523,7 @@ class App:
         self.running = True
         last_draw = 0.0
         last_frame = -1
+        last_resync = 0.0
         while self.running and self.phone.alive:
             motion = [0, 0]
             for e in pg.event.get():
@@ -505,12 +543,24 @@ class App:
                     self.handle_menu_event(e)
             if self.phone.video_size[0] and self.phone.video_size != self.window_video_size:
                 self.fit_window()
+            now = time.monotonic()
             if self.mode == "game":
                 self.mapper.set_size(*self.phone.video_size)
                 if motion != [0, 0]:
-                    self.mapper.mouse_motion(*motion)
-                self.mapper.tick()
-            now = time.monotonic()
+                    self.mapper.mouse_motion(*motion, now=now)
+                self.mapper.tick(now)
+                if now - last_resync > 0.05:
+                    last_resync = now
+                    self.mapper.resync(self.key_still_down)
+            self.loops += 1
+            if now - self.stats_t >= 1.0:
+                dt = now - self.stats_t
+                self.stats = (f"video in {(self.phone.decoded - self.stats_prev[0]) / dt:.0f} fps   "
+                              f"shown {(self.shown - self.stats_prev[1]) / dt:.0f} fps   "
+                              f"skipped {(self.phone.skipped - self.stats_prev[2]) / dt:.0f}/s   "
+                              f"input loop {self.loops / dt:.0f} Hz")
+                self.stats_prev = (self.phone.decoded, self.shown, self.phone.skipped)
+                self.stats_t, self.loops = now, 0
             if self.phone.frame_id != last_frame or now - last_draw > 1 / 30:
                 last_frame = self.phone.frame_id
                 last_draw = now
