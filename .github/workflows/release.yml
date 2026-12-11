@@ -1,0 +1,78 @@
+name: Build installer
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install NSIS
+        run: sudo apt-get update -q && sudo apt-get install -y -q nsis
+      - name: Build
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF_NAME#v}"; else V=""; fi
+          ./build.sh $V
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer
+          path: dist/*.exe
+
+  # Install it on a real Windows machine and check that everything loads
+  test-windows:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: installer
+      - name: Silent install
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem CODM-PC-Setup-*.exe | Select-Object -First 1
+          Start-Process $exe.FullName -ArgumentList "/S" -Wait
+          if (!(Test-Path "$env:LOCALAPPDATA\Programs\CODM PC\python\pythonw.exe")) { throw "not installed" }
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $dir = "$env:LOCALAPPDATA\Programs\CODM PC"
+          & "$dir\python\python.exe" -c @"
+          import sys, os
+          sys.path.insert(0, r'$dir\app')
+          os.environ['SDL_VIDEODRIVER'] = 'dummy'
+          import numpy, av, pygame, sounddevice
+          av.CodecContext.create('h264', 'r'); av.CodecContext.create('hevc', 'r')
+          import device, codmpc, home, keymapper, updater, version
+          print('version', version.VERSION, 'data dir', device.DATA_DIR)
+          print('adb', device.find_adb(''))
+          print('server', device.ensure_server())
+          cfg = codmpc.load_config()
+          print('keymap', codmpc.keymap_full_path(cfg['keymap']), os.path.isfile(codmpc.keymap_full_path(cfg['keymap'])))
+          print('SMOKE OK')
+          "@
+          if ($LASTEXITCODE -ne 0) { throw "smoke test failed" }
+
+  release:
+    needs: test-windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: installer
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" CODM-PC-Setup-*.exe -R "$GITHUB_REPOSITORY" \
+            --title "CODM PC ${GITHUB_REF_NAME#v}" \
+            --notes "Download CODM-PC-Setup and run it. Already installed? Click Update in the app."

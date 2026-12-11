@@ -1,0 +1,136 @@
+# CODM PC
+
+Our own app for playing CODM on your Infinix Note 10 Pro from the PC. It mirrors the phone into a window and turns your keyboard and mouse into multi-touch. Every button can be moved and rebound inside the app, no JSON editing needed.
+
+Under the hood it uses only the small scrcpy *server* that runs on the phone (the app downloads it by itself). The window, video, keymapper and editor are all ours, in about 1100 lines of Python you can change.
+
+## Install (Windows)
+
+1. Download **CODM-PC-Setup-x.y.z.exe** from [Releases](https://github.com/geoffreymamcer/codm-pc/releases/latest) and run it. Nothing else to install: Python, adb and everything else are inside.
+   Windows may show "Windows protected your PC" because the installer isn't signed: click **More info > Run anyway**.
+2. Open **CODM PC** from the desktop or Start menu.
+3. On the phone, keep **USB debugging** on and plug in USB. Tap **Allow** if the phone asks.
+4. When the dot turns green, click **PLAY**.
+
+The home window has your settings (picture quality, codec, sound, phone screen, button layout), a **Set up Wi-Fi** button, and an **Update** button that appears when a new version is out. One click downloads it, installs it and reopens the app. Your settings and button layouts are kept in `%APPDATA%\CODM PC` so updates never touch them.
+
+## Playing
+
+1. The window opens in **MENU mode**: your mouse clicks are taps, so you can move around CODM's menus. Right click is Back.
+2. Start an MP match, then press **`** (backtick, left of 1). Now you're in **GAME mode**: the mouse is locked and aims.
+3. Press **`** again, or **Tab** / **Esc** in a match, to get your mouse back.
+
+| Key | Action |
+|---|---|
+| W A S D | Move |
+| Shift + W | Sprint (pushes the joystick further) |
+| Mouse | Look and aim |
+| Left click / Right click | Fire / Aim down sights |
+| Space / C / Ctrl | Jump / Crouch / Prone |
+| R / Q | Reload / Swap weapon |
+| G / T (hold, release to throw) | Lethal / Tactical |
+| E | Operator skill |
+| 1 2 3 | Scorestreaks |
+| V | Melee |
+| Tab / Esc | Scoreboard / Settings, and frees the mouse |
+
+App keys, in any mode:
+
+| Key | What it does |
+|---|---|
+| F1 | Show the button circles over the game |
+| F2 | Layout editor (press again to save and leave) |
+| F3 | Show or hide help |
+| F5 / F6 | Look speed down / up (saved right away) |
+| F8 | Turn the phone's own screen off to save battery (mirroring keeps working) |
+| F11 | Fullscreen |
+| Esc in MENU mode | Back on the phone (close the window to quit) |
+
+## Fixing button positions (do this once)
+
+The positions are a guess at CODM's default MP HUD, so some will miss.
+
+1. Get into a Practice match so the HUD is visible, then press **F2**.
+2. **Drag** each circle onto the matching CODM button.
+3. Hover a circle and press:
+   - **Enter**, then any key or mouse button, to rebind it
+   - **M** to switch between `hold` (press and hold), `tap` (one quick tap) and `free_mouse` (tap, then give the mouse back)
+   - **Delete** to remove it
+4. Press **N** to add a new button where the mouse is, then press its key.
+5. **Scroll** over WASD to resize the joystick, or Shift + scroll for the sprint ring. Scroll over LOOK to change how far the aim finger drags before it re-centers.
+6. **F2** again saves to `keymaps\codm_mp.json`.
+
+Put the **LOOK** circle on an empty part of the right side of the screen, away from buttons.
+
+## Playing over Wi-Fi
+
+1. Phone and PC on the same Wi-Fi. Plug the phone in with USB.
+2. Click **Set up Wi-Fi** in the home window.
+3. Unplug the cable. From now on the app reconnects over Wi-Fi by itself.
+4. After the phone restarts, Wi-Fi debugging turns off. Click **Set up Wi-Fi** again with USB.
+
+Wi-Fi adds some delay. If it stutters, lower `bit_rate` in `config.json` to `4000000`, or use USB.
+
+## Sound on your PC headset
+
+Game sound plays on the PC by default and the phone goes quiet. This needs Android 11 or newer. **On Android 11, unlock the phone before you start the app**, or the phone refuses to share its sound. The log at the bottom of the home window says "PC audio on: (your headset)" when it works.
+
+- Sound plays on whatever Windows has as its **default output**. Set your headset as default in Windows sound settings before starting.
+- Sound crackles or cuts out: raise `audio_buffer_ms` to 80 or 100. It's 50 by default, which keeps it in sync with the picture.
+- Want sound on both the PC and the phone: set `phone_audio` to `true` (Android 13+ only).
+- Want sound on the phone only: set `pc_audio` to `false`.
+
+## Advanced settings (`config.json`)
+
+Most settings are on the home window. The rest are in `config.json`, which **Open settings folder** opens.
+
+| Setting | Meaning |
+|---|---|
+| `max_size` | `0` = the phone's full 2460x1080 (default). If the phone's encoder can't handle it, the app steps down to 2560, 1920... by itself. Set 1920 or 1600 only if the video lags. |
+| `bit_rate` | Video quality. 16000000 (default) for USB. Try 8000000 on Wi-Fi. |
+| `codec` | `h264` (default) or `h265`. H.265 is sharper at the same bit rate if the phone supports it. |
+| `scale_filter` | How the picture is resized to the window: `LANCZOS` (sharpest, default), `BICUBIC`, `BILINEAR` (fastest). |
+| `pc_audio` | `true` = game sound on the PC (default). |
+| `phone_audio` | `true` = also keep sound on the phone (Android 13+). |
+| `audio_buffer_ms` | Sound buffer. Lower = more in sync, higher = no crackle. |
+| `window_width` | `0` = 90% of your monitor. Or set a width in pixels. |
+| `max_fps` | 60 by default. |
+| `serial` | Saved by **Set up Wi-Fi**. Clear it to go back to USB only. |
+| `keymap` | Which keymap file to load. Copy `codm_mp.json` to make others, such as one for BR. |
+| `screen_off_on_start` | `true` turns the phone screen off when the app starts. |
+| `codec_options` | Advanced. Try `latency:int=0` for lower delay on some phones. |
+
+## Picture quality
+
+Three things make mirrored games look pixelated, and the app handles all of them:
+
+1. **Low mirror resolution.** Most tools send 1280 or 1600 wide. We send the phone's full 2460x1080 by default.
+2. **Low bit rate.** We use 16 Mbps (twice scrcpy's default), so movement doesn't smear into blocks.
+3. **Windows display scaling.** At 125% or 150% scaling, Windows quietly stretches the window, which blurs everything. The app turns that off for itself, so one video pixel lands on one screen pixel. Resizing uses Lanczos, the sharpest filter.
+
+For the sharpest picture, press **F11** for fullscreen. The window title shows the resolution and codec the phone is actually sending.
+
+## If something goes wrong
+
+- **"No phone found"**: check the cable, and that USB debugging is on. Unplug and plug in again.
+- **"not authorized"**: unlock the phone and tap Allow on the prompt.
+- **Camera spins or stops when you flick fast**: raise the LOOK radius in the editor (scroll over LOOK).
+- **Moving is jerky or doesn't run**: resize the joystick ring (scroll over WASD) so it matches CODM's joystick.
+- **Black window or the phone server exits**: close it and start again. If it keeps happening, set `max_size` to 1920 and `codec` to `h264`.
+- **Video lags or stutters**: lower `bit_rate` to 8000000, then `max_size` to 1920.
+- The home window shows the latest log lines. The full log is `codmpc.log` in the settings folder: send it if you need help.
+
+## Making a new release (for the developer)
+
+Bump `VERSION` in `version.py`, commit, then push a tag like `v1.0.1`. GitHub Actions builds the installer on Linux, installs and tests it on Windows, and publishes it as a release. Installed apps then show the Update button.
+
+## Files
+
+- `codmpc.py`: window, modes, layout editor
+- `keymapper.py`: keys and mouse to touches (joystick, aim finger, buttons)
+- `audio.py`: plays the phone's sound on the PC
+- `home.py`: the home window
+- `updater.py`: one-click updates from GitHub Releases
+- `build.sh`, `installer/`: builds the Windows installer
+- `device.py`: adb, the scrcpy server on the phone, video decoding, touch messages
+- `keymaps/codm_mp.json`: your layout

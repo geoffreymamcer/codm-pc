@@ -1,0 +1,4 @@
+pygame-ce>=2.5
+av>=12
+numpy
+sounddevice

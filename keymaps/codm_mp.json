@@ -1,0 +1,173 @@
+{
+  "name": "CODM MP - Infinix Note 10 Pro",
+  "toggle_key": "`",
+  "look": {
+    "anchor": [
+      0.62,
+      0.38
+    ],
+    "sens_x": 1.0,
+    "sens_y": 1.0,
+    "radius": 0.3,
+    "idle_release_ms": 150
+  },
+  "joystick": {
+    "center": [
+      0.14,
+      0.72
+    ],
+    "radius": 0.12,
+    "up": "w",
+    "left": "a",
+    "down": "s",
+    "right": "d",
+    "sprint_key": "left shift",
+    "sprint_radius": 0.22
+  },
+  "buttons": [
+    {
+      "name": "Fire",
+      "key": "mouse_left",
+      "pos": [
+        0.86,
+        0.6
+      ],
+      "mode": "hold"
+    },
+    {
+      "name": "ADS",
+      "key": "mouse_right",
+      "pos": [
+        0.95,
+        0.47
+      ],
+      "mode": "hold"
+    },
+    {
+      "name": "Jump",
+      "key": "space",
+      "pos": [
+        0.95,
+        0.68
+      ],
+      "mode": "hold"
+    },
+    {
+      "name": "Crouch",
+      "key": "c",
+      "pos": [
+        0.86,
+        0.88
+      ],
+      "mode": "hold"
+    },
+    {
+      "name": "Prone",
+      "key": "left ctrl",
+      "pos": [
+        0.95,
+        0.86
+      ],
+      "mode": "hold"
+    },
+    {
+      "name": "Reload",
+      "key": "r",
+      "pos": [
+        0.77,
+        0.82
+      ],
+      "mode": "tap"
+    },
+    {
+      "name": "Swap weapon",
+      "key": "q",
+      "pos": [
+        0.62,
+        0.9
+      ],
+      "mode": "tap"
+    },
+    {
+      "name": "Lethal grenade",
+      "key": "g",
+      "pos": [
+        0.7,
+        0.72
+      ],
+      "mode": "hold"
+    },
+    {
+      "name": "Tactical grenade",
+      "key": "t",
+      "pos": [
+        0.7,
+        0.86
+      ],
+      "mode": "hold"
+    },
+    {
+      "name": "Operator skill",
+      "key": "e",
+      "pos": [
+        0.79,
+        0.47
+      ],
+      "mode": "tap"
+    },
+    {
+      "name": "Scorestreak 1",
+      "key": "1",
+      "pos": [
+        0.05,
+        0.36
+      ],
+      "mode": "tap"
+    },
+    {
+      "name": "Scorestreak 2",
+      "key": "2",
+      "pos": [
+        0.05,
+        0.46
+      ],
+      "mode": "tap"
+    },
+    {
+      "name": "Scorestreak 3",
+      "key": "3",
+      "pos": [
+        0.05,
+        0.56
+      ],
+      "mode": "tap"
+    },
+    {
+      "name": "Melee",
+      "key": "v",
+      "pos": [
+        0.7,
+        0.6
+      ],
+      "mode": "tap"
+    },
+    {
+      "name": "Scoreboard",
+      "key": "tab",
+      "pos": [
+        0.3,
+        0.04
+      ],
+      "mode": "free_mouse"
+    },
+    {
+      "name": "Settings",
+      "key": "escape",
+      "pos": [
+        0.03,
+        0.05
+      ],
+      "mode": "free_mouse"
+    }
+  ]
+}
