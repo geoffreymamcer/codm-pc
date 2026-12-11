@@ -20,10 +20,10 @@ GREEN = (60, 190, 100)
 RED = (230, 80, 80)
 
 QUALITY = [
-    ("Max (full resolution)", 0, 16_000_000),
-    ("High (1920)", 1920, 12_000_000),
-    ("Balanced (1600)", 1600, 8_000_000),
-    ("Fast, for Wi-Fi (1280)", 1280, 4_000_000),
+    ("Sharpest (full 2460, may cap fps)", 0, 16_000_000),
+    ("Smooth 90 fps (1920)", 1920, 12_000_000),
+    ("Fastest (1600)", 1600, 8_000_000),
+    ("Lowest delay (1280)", 1280, 6_000_000),
 ]
 SOUND = [("PC headset", True, False), ("PC + phone (Android 13+)", True, True),
          ("Phone only", False, False)]

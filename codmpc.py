@@ -16,6 +16,10 @@ from device import APP_DIR, DATA_DIR, Adb, DeviceError, Phone, find_adb, log, se
 from keymapper import DOWN, MOVE, UP, KeyMapper, load_keymap, save_keymap
 
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+# Ask the phone's encoder for real-time, no-buffering mode (Android 11+;
+# phones that don't know a key ignore it, and we retry without them if not)
+LOW_LATENCY_OPTIONS = "priority:int=0,latency:int=0,max-bframes:int=0"
+
 DEFAULT_CONFIG = {
     "adb": "",
     "serial": "",
@@ -26,10 +30,14 @@ DEFAULT_CONFIG = {
     "pc_audio": True,
     "phone_audio": False,
     "audio_buffer_ms": 50,
-    "scale_filter": "LANCZOS",
-    "max_fps": 60,
+    "scale_filter": "BICUBIC",
+    "max_fps": 0,
+    "hw_decode": "auto",
+    "wifi_bit_rate": 8000000,
+    "wifi_max_size": 1920,
     "video_encoder": "",
-    "codec_options": "",
+    "codec_options": LOW_LATENCY_OPTIONS,
+    "config_version": 3,
     "window_width": 0,
     "screen_off_on_start": False,
 }
@@ -83,6 +91,16 @@ def load_config():
     if os.path.isfile(CONFIG_PATH):
         with open(CONFIG_PATH, encoding="utf-8") as f:
             cfg.update(json.load(f))
+        if cfg.get("config_version", 1) < 3:
+            # v1.3: uncapped fps (was 60), faster resize filter, low-latency encoder
+            if cfg.get("max_fps") == 60:
+                cfg["max_fps"] = 0
+            if cfg.get("scale_filter") == "LANCZOS":
+                cfg["scale_filter"] = "BICUBIC"
+            if not cfg.get("codec_options"):
+                cfg["codec_options"] = LOW_LATENCY_OPTIONS
+            cfg["config_version"] = 3
+            save_config(cfg)
     else:
         save_config(cfg)
     return cfg
@@ -572,13 +590,47 @@ def start_session(cfg, adb, serial=None, keymap=None):
             player = AudioPlayer(cfg["audio_buffer_ms"])
         except Exception as e:  # noqa: BLE001
             log("No PC sound (sound stays on the phone):", e)
-    phone = Phone(adb, max_size=cfg["max_size"], bit_rate=cfg["bit_rate"],
+    wifi = ":" in (adb.serial or "")
+    max_size, bit_rate = cfg["max_size"], cfg["bit_rate"]
+    if wifi:
+        # Wi-Fi carries less, and a smaller stream arrives sooner
+        bit_rate = min(bit_rate, cfg["wifi_bit_rate"])
+        if cfg["wifi_max_size"] and (not max_size or max_size > cfg["wifi_max_size"]):
+            max_size = cfg["wifi_max_size"]
+        log(f"Wi-Fi mode: {max_size or 'full'} px, {bit_rate // 1_000_000} Mbps")
+
+    def make(codec_options):
+        p = Phone(adb, max_size=max_size, bit_rate=bit_rate,
                   max_fps=cfg["max_fps"], video_encoder=cfg["video_encoder"],
-                  codec_options=cfg["codec_options"], codec=cfg["codec"],
+                  codec_options=codec_options, codec=cfg["codec"],
                   audio=player is not None, phone_audio=cfg["phone_audio"],
                   on_audio=player.push if player else None)
+        p.hw_decode = cfg.get("hw_decode", "auto")
+        return p
+
+    def start_and_wait(p):
+        p.start()
+        # the encoder is set up after the connection: wait for real video
+        t = time.time()
+        while p.alive and p.decoded == 0 and time.time() - t < 8:
+            time.sleep(0.05)
+        if not p.alive:
+            raise DeviceError(p.error or "The phone stopped sending video")
+
+    phone = make(cfg["codec_options"])
     try:
-        phone.start()
+        try:
+            start_and_wait(phone)
+        except DeviceError:
+            if not cfg["codec_options"]:
+                raise
+            # this phone's encoder didn't like the low-latency options
+            phone.stop()
+            log("Retrying without the low-latency encoder options")
+            phone = make("")
+            start_and_wait(phone)
+            cfg["codec_options"] = ""
+            save_config(cfg)
     except Exception:
         phone.stop()
         if player:

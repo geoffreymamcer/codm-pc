@@ -11,7 +11,6 @@ import io
 import os
 import platform
 import random
-import select
 import shutil
 import socket
 import struct
@@ -233,6 +232,10 @@ class Phone:
         self.scale_filter = "LANCZOS"
         self.decoded = 0
         self.skipped = 0
+        self.hw_decode = "auto"
+        self.decoder_kind = "software"
+        self.last_config = b""
+        self._frame_cv = threading.Condition()
         self.frame_id = 0
         self.alive = False
         self.error = None
@@ -254,11 +257,13 @@ class Phone:
             # do it, the server retries at 2560, 1920, 1600... by itself
             f"video_codec={self.codec}", f"max_size={self.max_size}",
             "downsize_on_error=true",
-            f"video_bit_rate={self.bit_rate}", f"max_fps={self.max_fps}",
+            f"video_bit_rate={self.bit_rate}",
             "clipboard_autosync=false", "stay_awake=true", "cleanup=true",
         ]
         if self.codec_options:
             args.append(f"video_codec_options={self.codec_options}")
+        if self.max_fps:          # 0 = as fast as the phone's screen (60/90/120 Hz)
+            args.append(f"max_fps={self.max_fps}")
         if self.audio:
             args.append("audio_codec=raw")
             if self.phone_audio:
@@ -338,10 +343,15 @@ class Phone:
 
     # -- video
     def _video_loop(self):
+        """Reads and decodes video. Resizing runs on a second thread
+        (_convert_loop), so decoding never waits for it and the two run in
+        parallel (both release the GIL)."""
         import av
+        threading.Thread(target=self._convert_loop, daemon=True).start()
         try:
-            decoder = self._new_decoder(av, CODECS[self.codec][1])
+            decoder = self._new_decoder(av, CODECS[self.codec][1], self.hw_decode)
             config = b""
+            errors = 0
             while self.alive:
                 header = _recv_exact(self.video_sock, 12)
                 if header[0] & 0x80:                      # session packet
@@ -353,49 +363,87 @@ class Phone:
                 payload = _recv_exact(self.video_sock, size)
                 if pts_flags & (1 << 62):                 # config packet (SPS/PPS)
                     config = payload
+                    self.last_config = payload
                     continue
                 if config:
                     payload = config + payload
                     config = b""
-                packet = av.Packet(payload)
                 try:
-                    frames = decoder.decode(packet)
-                except av.error.InvalidDataError:
+                    frames = decoder.decode(av.Packet(payload))
+                    errors = 0
+                except av.error.FFmpegError as e:
+                    errors += 1
+                    if self.decoder_kind != "software" and errors >= 3:
+                        log(f"GPU decoding failed ({e}); switching to CPU decoding")
+                        decoder = self._new_decoder(av, CODECS[self.codec][1], "off")
+                        config = self.last_config
                     continue
                 if not frames:
                     continue
-                frame = frames[-1]
-                self.latest_frame = frame
-                self.decoded += 1
-                # Resize here, on the video thread, so the input loop never
-                # waits on it. If more video is already waiting, skip this
-                # frame: showing the newest one keeps the delay low.
-                if select.select([self.video_sock], [], [], 0)[0]:
-                    self.skipped += 1
-                    continue
-                tw, th = self.target_size
-                if tw > 0 and th > 0:
-                    rgb = frame.reformat(width=tw, height=th, format="rgb24",
-                                         interpolation=self.scale_filter).to_ndarray()
-                    self.latest_rgb = ((tw, th), rgb.tobytes())
-                self.frame_id += 1
+                with self._frame_cv:
+                    self.latest_frame = frames[-1]
+                    self.decoded += 1
+                    self._frame_cv.notify()
         except Exception as e:  # noqa: BLE001
             if self.alive:
                 self.error = str(e)
                 log("Video stopped:", e)
             self.alive = False
+            with self._frame_cv:
+                self._frame_cv.notify()
 
-    @staticmethod
-    def _new_decoder(av, name):
-        dec = av.CodecContext.create(name, "r")
+    def _convert_loop(self):
+        """Turns the newest decoded frame into window-sized RGB. Frames that
+        arrive while it's busy are skipped: showing the newest keeps delay low."""
+        done = 0
+        while self.alive:
+            with self._frame_cv:
+                while self.alive and self.decoded == done:
+                    self._frame_cv.wait(0.5)
+                frame, n = self.latest_frame, self.decoded
+            if not self.alive or frame is None:
+                continue
+            self.skipped += max(0, n - done - 1)
+            done = n
+            tw, th = self.target_size
+            if tw <= 0 or th <= 0:
+                continue
+            try:
+                rgb = frame.reformat(width=tw, height=th, format="rgb24",
+                                     interpolation=self.scale_filter).to_ndarray()
+            except Exception as e:  # noqa: BLE001
+                log("Resize failed:", e)
+                continue
+            self.latest_rgb = ((tw, th), rgb.tobytes())
+            self.frame_id += 1
+
+    def _new_decoder(self, av, name, hw="auto"):
+        dec = None
+        self.decoder_kind = "software"
+        if hw != "off" and os.name == "nt":
+            from av.codec.hwaccel import HWAccel, hwdevices_available
+            have = hwdevices_available()
+            for kind in ("d3d11va", "dxva2"):
+                if kind in have:
+                    try:
+                        dec = av.CodecContext.create(
+                            name, "r", hwaccel=HWAccel(kind, allow_software_fallback=True))
+                        self.decoder_kind = kind
+                        break
+                    except Exception as e:  # noqa: BLE001
+                        log(f"GPU decoding ({kind}) unavailable: {e}")
+        if dec is None:
+            dec = av.CodecContext.create(name, "r")
+            try:
+                dec.thread_type = "SLICE"   # frame threading adds frames of delay
+            except Exception:
+                pass
         try:
-            dec.thread_type = "SLICE"   # frame threading adds frames of delay
+            from av.codec.context import Flags
+            dec.flags |= Flags.low_delay    # output each frame as soon as it's decoded
         except Exception:
             pass
-        try:
-            dec.options = {"flags": "low_delay"}
-        except Exception:
-            pass
+        log(f"Video decoding: {self.decoder_kind}")
         return dec
 
     def _audio_loop(self):

@@ -96,7 +96,9 @@ Most settings are on the home window. The rest are in `config.json`, which **Ope
 | `phone_audio` | `true` = also keep sound on the phone (Android 13+). |
 | `audio_buffer_ms` | Sound buffer. Lower = more in sync, higher = no crackle. |
 | `window_width` | `0` = 90% of your monitor. Or set a width in pixels. |
-| `max_fps` | 60 by default. |
+| `max_fps` | `0` = as fast as the phone (default). |
+| `hw_decode` | `auto` = decode on the graphics card when possible, `off` = CPU only. |
+| `wifi_bit_rate` / `wifi_max_size` | Lighter stream used automatically over Wi-Fi (8 Mbps, 1920). |
 | `serial` | Saved by **Set up Wi-Fi**. Clear it to go back to USB only. |
 | `keymap` | Which keymap file to load. Copy `codm_mp.json` to make others, such as one for BR. |
 | `screen_off_on_start` | `true` turns the phone screen off when the app starts. |
@@ -108,13 +110,22 @@ Most settings are on the home window. The rest are in `config.json`, which **Ope
 - WASD stays inside the joystick ring, so it never triggers CODM's sprint lock. For sprinting, turn on CODM's own **Auto sprint**, or set `sprint_key` (for example `"left shift"`) in your keymap file. Note that CODM's sprint lock keeps running until you pull back.
 - If something feels stuck, press F4: it shows exactly which keys and fingers are down.
 
+## FPS and delay
+
+- The mirror runs as fast as your phone's screen: up to **90 fps** on your 90 Hz phone. It can't go higher than the phone, because the phone only makes that many frames. Your PC monitor also needs 90 Hz or more to show all of them, since a 60 Hz monitor shows 60.
+- In CODM, set the frame rate to the highest option (and the phone's display to 90 Hz), or the phone itself only makes 60.
+- Full resolution (2460) can be too much for some phone encoders to do at 90 fps. If **F4** shows "video in" stuck below 90, pick **Smooth 90 fps (1920)** under Picture quality.
+- Over **Wi-Fi**, the app automatically sends a lighter stream (1920, 8 Mbps) so it arrives sooner. Change `wifi_max_size` / `wifi_bit_rate` in `config.json` if your Wi-Fi is strong. A 5 GHz Wi-Fi network, with the phone close to the router, makes the biggest difference. USB is still the lowest delay.
+- The phone's video encoder runs in low-latency mode. If your phone doesn't support it, the app turns it off by itself.
+- Video is decoded on your graphics card when possible (falls back to the CPU by itself).
+
 ## Picture quality
 
 Three things make mirrored games look pixelated, and the app handles all of them:
 
 1. **Low mirror resolution.** Most tools send 1280 or 1600 wide. We send the phone's full 2460x1080 by default.
 2. **Low bit rate.** We use 16 Mbps (twice scrcpy's default), so movement doesn't smear into blocks.
-3. **Windows display scaling.** At 125% or 150% scaling, Windows quietly stretches the window, which blurs everything. The app turns that off for itself, so one video pixel lands on one screen pixel. Resizing uses Lanczos, the sharpest filter.
+3. **Windows display scaling.** At 125% or 150% scaling, Windows quietly stretches the window, which blurs everything. The app turns that off for itself, so one video pixel lands on one screen pixel. Resizing uses bicubic, which is sharp and fast (set `scale_filter` to `LANCZOS` for a touch sharper at some fps cost).
 
 For the sharpest picture, press **F11** for fullscreen. The window title shows the resolution and codec the phone is actually sending.
 
