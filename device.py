@@ -236,6 +236,8 @@ class Phone:
         self.decoder_kind = "software"
         self.last_config = b""
         self._frame_cv = threading.Condition()
+        self.latest_times = (0.0, 0.0)
+        self.rgb_times = (0.0, 0.0, 0.0)
         self.frame_id = 0
         self.alive = False
         self.error = None
@@ -361,6 +363,7 @@ class Phone:
                     continue
                 pts_flags, size = struct.unpack(">QI", header)
                 payload = _recv_exact(self.video_sock, size)
+                t_recv = time.perf_counter()
                 if pts_flags & (1 << 62):                 # config packet (SPS/PPS)
                     config = payload
                     self.last_config = payload
@@ -382,6 +385,7 @@ class Phone:
                     continue
                 with self._frame_cv:
                     self.latest_frame = frames[-1]
+                    self.latest_times = (t_recv, time.perf_counter())
                     self.decoded += 1
                     self._frame_cv.notify()
         except Exception as e:  # noqa: BLE001
@@ -400,7 +404,7 @@ class Phone:
             with self._frame_cv:
                 while self.alive and self.decoded == done:
                     self._frame_cv.wait(0.5)
-                frame, n = self.latest_frame, self.decoded
+                frame, n, times = self.latest_frame, self.decoded, self.latest_times
             if not self.alive or frame is None:
                 continue
             self.skipped += max(0, n - done - 1)
@@ -415,6 +419,7 @@ class Phone:
                 log("Resize failed:", e)
                 continue
             self.latest_rgb = ((tw, th), rgb.tobytes())
+            self.rgb_times = times + (time.perf_counter(),)   # received, decoded, resized
             self.frame_id += 1
 
     def _new_decoder(self, av, name, hw="auto"):
@@ -490,6 +495,9 @@ class Phone:
             except OSError as e:
                 self.error = str(e)
                 self.alive = False
+
+    def send_raw(self, data):
+        self._send(data)
 
     def touch(self, action, pointer_id, x, y):
         """x, y in video pixels. Ignored by the phone if the size is stale."""

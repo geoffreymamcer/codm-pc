@@ -41,7 +41,7 @@ App keys, in any mode:
 | F2 | Layout editor (press again to save and leave) |
 | F7 | Next profile |
 | F3 | Show or hide help |
-| F4 | Debug overlay: video and input rates, where each finger is touching, which keys the app thinks are held |
+| F4 | Debug overlay: fps, the PC-side delay (decode, resize, to screen), where each finger is touching, which keys are held |
 | F5 / F6 | Look speed down / up (saved right away) |
 | F8 | Turn the phone's own screen off to save battery (mirroring keeps working) |
 | F11 | Fullscreen |
@@ -104,6 +104,15 @@ Most settings are on the home window. The rest are in `config.json`, which **Ope
 | `screen_off_on_start` | `true` turns the phone screen off when the app starts. |
 | `codec_options` | Advanced. Try `latency:int=0` for lower delay on some phones. |
 
+## Phone keymapper mode (PC as OTG mouse and keyboard)
+
+Want to use a keymapper app on the phone instead (Mantis, Panda, and similar)? On the home window, set **Controls** to **Keymapper app on the phone (OTG)**.
+
+- The PC's mouse and keyboard show up on the phone as a real USB mouse and keyboard ("CODM PC Keyboard" / "CODM PC Mouse"), over USB **and** Wi-Fi. The phone app does the key mapping; the PC only mirrors the screen and sound, at the same fps and resolution.
+- Press **`** (or F12) to send the mouse and keyboard to the phone. Every key goes to the phone, F keys and ` included. Press **F12** to get the mouse back on the PC.
+- In menu mode, PC clicks are still taps, so you can use the phone normally.
+- Activate your keymapper app the way it normally needs. Whether CODM treats a mouse and keyboard differently is up to the game.
+
 ## Smooth aim and movement
 
 - The aim finger has a big drag area (the red ring with F4). When it reaches the edge, it lifts and presses again at the center, with a one-frame pause so CODM doesn't lose or jump the motion. If aim still catches during long turns, make the aim area bigger (F2, drag its corner).
@@ -118,6 +127,7 @@ Most settings are on the home window. The rest are in `config.json`, which **Ope
 - Over **Wi-Fi**, the app automatically sends a lighter stream (1920, 8 Mbps) so it arrives sooner. Change `wifi_max_size` / `wifi_bit_rate` in `config.json` if your Wi-Fi is strong. A 5 GHz Wi-Fi network, with the phone close to the router, makes the biggest difference. USB is still the lowest delay.
 - The phone's video encoder runs in low-latency mode. If your phone doesn't support it, the app turns it off by itself.
 - Video is decoded on your graphics card when possible (falls back to the CPU by itself).
+- **F4** shows the delay added on the PC (from the moment a frame arrives to the moment it's on screen). The full delay you feel also includes the phone capturing and encoding the frame, the cable or Wi-Fi, and your monitor.
 
 ## Picture quality
 

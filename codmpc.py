@@ -40,6 +40,7 @@ DEFAULT_CONFIG = {
     "config_version": 3,
     "window_width": 0,
     "screen_off_on_start": False,
+    "phone_keymapper": False,
 }
 
 PASSTHROUGH_ID = 99
@@ -142,6 +143,9 @@ class App:
         self.stats_prev = (0, 0, 0)
         self.scale_filter = cfg.get("scale_filter", "LANCZOS")
         self.start_mode = start_mode
+        self.hid_mode = bool(cfg.get("phone_keymapper"))
+        self.hid = None
+        self.lat = None               # smoothed PC-side delay, ms (recv, decode, resize, shown)
 
     # ------------------------------------------------------------ plumbing
     def _send_touch(self, action, pid, x, y):
@@ -171,6 +175,8 @@ class App:
     def set_mode(self, mode):
         pg = self.pg
         self.mapper.release_all()
+        if self.hid:
+            self.hid.release_all()
         if self.passthrough_down:
             self.phone.touch(UP, PASSTHROUGH_ID, 0, 0)
             self.passthrough_down = False
@@ -186,6 +192,9 @@ class App:
         if mode == "edit":
             self.editor.sel = None
             self.editor.binding = None
+        if game and self.hid_mode:
+            self.say("PHONE KEYMAPPER: mouse and keyboard go to the phone. F12 = mouse back")
+            return
         self.say({"game": "GAME MODE - press ` to free the mouse",
                   "menu": "Menu mode - mouse clicks are taps",
                   "edit": "Edit layout: click a control to set its key, drag to move"}[mode])
@@ -327,6 +336,18 @@ class App:
         else:
             self.mapper.key_up(name)
 
+    def handle_hid_event(self, e, motion):
+        pg = self.pg
+        if e.type == pg.MOUSEMOTION:
+            motion[0] += e.rel[0]
+            motion[1] += e.rel[1]
+        elif e.type in (pg.KEYDOWN, pg.KEYUP):
+            self.hid.key(e.scancode, e.type == pg.KEYDOWN)
+        elif e.type in (pg.MOUSEBUTTONDOWN, pg.MOUSEBUTTONUP):
+            self.hid.mouse_button(e.button, e.type == pg.MOUSEBUTTONDOWN)
+        elif e.type == pg.MOUSEWHEEL:
+            self.hid.wheel(e.y, e.x)
+
     def handle_menu_event(self, e):
         pg = self.pg
         r = self.video_rect()
@@ -355,7 +376,15 @@ class App:
         if self.mode == "edit" and self.editor.capturing_keys():
             return False
         name = self.key_name(e)
-        if name == self.km.get("toggle_key", "`") and self.mode != "edit":
+        if self.hid_mode and self.mode == "game":
+            # every key goes to the phone, except F12 to get the mouse back
+            if e.key == pg.K_F12:
+                self.set_mode("menu")
+                return True
+            return False
+        if self.hid_mode and self.mode == "menu" and e.key in (pg.K_F12, pg.K_BACKQUOTE):
+            self.set_mode("game")
+        elif name == self.km.get("toggle_key", "`") and self.mode != "edit":
             self.set_mode("menu" if self.mode == "game" else "game")
         elif e.key == pg.K_F1:
             self.show_overlay = not self.show_overlay
@@ -395,6 +424,11 @@ class App:
     def draw_debug(self):
         pg = self.pg
         self.text(self.stats or "measuring...", (10, self.screen.get_height() - 56), small=True)
+        if self.lat:
+            d, rz, sh, tot = self.lat
+            self.text(f"PC delay: {tot:.1f} ms  (decode {d:.1f} [{self.phone.decoder_kind}], "
+                      f"resize {rz:.1f}, to screen {sh:.1f})   + phone encode + cable/Wi-Fi + monitor",
+                      (10, self.screen.get_height() - 104), small=True)
         vw, vh = self.phone.video_size
         if not vw:
             return
@@ -425,6 +459,7 @@ class App:
                 self.surface = pg.image.frombuffer(data, size, "RGB")
                 self.surface_frame = self.phone.frame_id
                 self.shown += 1
+                self.pending_lat = self.phone.rgb_times
         if self.surface is not None:
             if self.surface.get_size() != r.size:      # window just resized
                 self.surface = pg.transform.smoothscale(self.surface, r.size)
@@ -453,6 +488,13 @@ class App:
         if msg and time.monotonic() < until:
             self.text(msg, (10, scr.get_height() - 30))
         pg.display.flip()
+        if getattr(self, "pending_lat", None) and self.pending_lat[0]:
+            t0, t1, t2 = self.pending_lat
+            now = time.perf_counter()
+            sample = ((t1 - t0) * 1000, (t2 - t1) * 1000, (now - t2) * 1000, (now - t0) * 1000)
+            self.lat = sample if self.lat is None else tuple(
+                a * 0.9 + b * 0.1 for a, b in zip(self.lat, sample))
+            self.pending_lat = None
 
     def text(self, s, pos, small=False, color=(255, 255, 255), center=False, surf=None):
         font = self.font_small if small else self.font
@@ -518,6 +560,11 @@ class App:
         self.running = True
         import threading
         threading.Thread(target=self._watch_app, daemon=True).start()
+        if self.hid_mode:
+            from hid import HidBridge
+            self.hid = HidBridge(self.phone.send_raw)
+            self.hid.create()
+            self.say("Phone keymapper mode: press ` to send mouse and keyboard to the phone", 6)
         if self.start_mode == "edit":
             self.set_mode("edit")
         last_draw = 0.0
@@ -534,6 +581,8 @@ class App:
                         self.set_mode("menu")
                 elif self.handle_global_key(e):
                     pass
+                elif self.mode == "game" and self.hid:
+                    self.handle_hid_event(e, motion)
                 elif self.mode == "game":
                     self.handle_game_event(e, motion)
                 elif self.mode == "edit":
@@ -546,7 +595,10 @@ class App:
                 self.switch_profile(self.pending_profile)
                 self.pending_profile = None
             now = time.monotonic()
-            if self.mode == "game":
+            if self.mode == "game" and self.hid:
+                if motion != [0, 0]:
+                    self.hid.mouse_move(*motion)
+            elif self.mode == "game":
                 self.mapper.set_size(*self.phone.video_size)
                 if motion != [0, 0]:
                     self.mapper.mouse_motion(*motion, now=now)
@@ -570,6 +622,8 @@ class App:
             clock.tick(500)
 
         self.mapper.release_all()
+        if self.hid:
+            self.hid.destroy()
         if self.dirty_keymap:
             self.save()
         if not getattr(self, "screen_on", True):

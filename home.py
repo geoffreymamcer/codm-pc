@@ -197,6 +197,8 @@ class Home:
             ("Video codec", "H.265 (sharper)" if c["codec"] == "h265" else "H.264 (works everywhere)", "codec"),
             ("Game sound", SOUND[snd][0], "sound"),
             ("Phone screen while playing", "Off (saves battery)" if c["screen_off_on_start"] else "On", "screen"),
+            ("Controls", "Keymapper app on the phone (OTG)" if c.get("phone_keymapper")
+             else "CODM PC keymapper (built in)", "controls"),
             ("Button layout (profile)", self.profile_name(c["keymap"]), "keymap"),
         ]
 
@@ -220,6 +222,8 @@ class Home:
             cur = next((i for i, x in enumerate(SOUND)
                         if x[1] == c["pc_audio"] and (x[2] == c["phone_audio"] or not x[1])), 0)
             _, c["pc_audio"], c["phone_audio"] = SOUND[(cur + 1) % len(SOUND)]
+        elif key == "controls":
+            c["phone_keymapper"] = not c.get("phone_keymapper", False)
         elif key == "screen":
             c["screen_off_on_start"] = not c["screen_off_on_start"]
         elif key == "keymap":
@@ -313,7 +317,7 @@ class Home:
     def open_window(self):
         dh = pg.display.get_desktop_sizes()[0][1]
         self.u = max(1.0, dh / 1080)
-        self.screen = pg.display.set_mode((int(900 * self.u), int(680 * self.u)))
+        self.screen = pg.display.set_mode((int(900 * self.u), int(740 * self.u)))
         pg.display.set_caption("CODM PC")
         try:
             import warnings
