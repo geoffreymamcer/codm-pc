@@ -1,0 +1,75 @@
+name: Rust test build
+
+# Builds the Rust version on Windows for every push to a work branch, and
+# uploads a portable zip to try it without installing (Actions > run >
+# Artifacts). It does not make a release, so installed copies don't update.
+on:
+  push:
+    branches-ignore: [main]
+  workflow_dispatch:
+
+env:
+  FFMPEG_URL: https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-lgpl-shared-7.1.zip
+  SERVER_VERSION: "5.0.1"
+  SERVER_SHA256: "764eb6f79811d5211fe9df341120882ba9994c7a61b897d7bf3fb662e53bc536"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: FFmpeg (headers, import libs, DLLs)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest $env:FFMPEG_URL -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-dl
+          $dir = (Get-ChildItem ffmpeg-dl -Directory | Select-Object -First 1).FullName
+          Get-ChildItem "$dir\lib" | Select-Object -First 20 | ForEach-Object { $_.Name }
+          "FFMPEG_DIR=$dir" | Out-File -Append $env:GITHUB_ENV
+          "$dir\bin" | Out-File -Append $env:GITHUB_PATH
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -Append $env:GITHUB_ENV
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: rust-win-${{ hashFiles('Cargo.lock') }}
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Tests (keymapper matches the Python version touch for touch)
+        run: cargo test --release
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $out = "dist\CODM PC"
+          New-Item -ItemType Directory -Force "$out\bin" | Out-Null
+          Copy-Item target\release\codm-pc.exe "$out\CODM PC.exe"
+          foreach ($n in "avcodec", "avutil", "swresample") {
+            Copy-Item "$env:FFMPEG_DIR\bin\$n-*.dll" $out
+          }
+          Copy-Item -Recurse keymaps $out
+          Copy-Item icon.ico $out
+          $srv = "$out\bin\scrcpy-server-v$env:SERVER_VERSION"
+          Invoke-WebRequest "https://github.com/Genymobile/scrcpy/releases/download/v$env:SERVER_VERSION/scrcpy-server-v$env:SERVER_VERSION" -OutFile $srv
+          if ((Get-FileHash $srv -Algorithm SHA256).Hash.ToLower() -ne $env:SERVER_SHA256) { throw "scrcpy server checksum mismatch" }
+          Invoke-WebRequest https://dl.google.com/android/repository/platform-tools-latest-windows.zip -OutFile pt.zip
+          Expand-Archive pt.zip -DestinationPath "$out\bin"
+          Get-ChildItem -Recurse $out | Measure-Object -Property Length -Sum | ForEach-Object { "{0:N1} MB" -f ($_.Sum / 1MB) }
+
+      - name: Smoke test (only the packaged files, on a clean PATH)
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          $p = Start-Process "dist\CODM PC\CODM PC.exe" -ArgumentList "--smoke" -Wait -PassThru
+          Get-Content "$env:APPDATA\CODM PC\codmpc.log"
+          if ($p.ExitCode -ne 0) { throw "smoke test failed: exit $($p.ExitCode)" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CODM-PC-rust-test-${{ github.sha }}
+          path: dist
