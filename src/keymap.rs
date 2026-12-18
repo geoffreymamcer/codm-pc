@@ -29,6 +29,10 @@ pub struct Keymap {
     pub apps: Option<Vec<String>>,
     #[serde(default = "d_format")]
     pub format: u32,
+    /// A new finger never reuses the phone's pointer id of one lifted less
+    /// than this long ago (see mapper.rs). 34 ms = 2 frames at 60 fps.
+    #[serde(default = "d_reuse")]
+    pub touch_reuse_ms: f64,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -114,6 +118,7 @@ fn d_toggle() -> String { "`".into() }
 fn d_look() -> Option<Look> { Some(Look::default()) }
 fn d_joystick() -> Option<Joystick> { Some(Joystick::default()) }
 fn d_format() -> u32 { 1 }
+fn d_reuse() -> f64 { 34.0 }
 fn d_pos() -> [f64; 2] { [0.5, 0.5] }
 fn d_mode() -> String { "hold".into() }
 fn d_size() -> f64 { 0.045 }

@@ -1,6 +1,15 @@
 //! Turns keyboard and mouse input into multi-touch on the phone.
-//! A straight port of the Python keymapper (v1.4.0), including the aim
-//! re-center state machine that made v1.1 smooth.
+//! A port of the Python keymapper (v1.4.0), including the aim re-center
+//! state machine that made v1.1 smooth, plus a guard the Python version
+//! didn't have: finger numbers are never reused too soon.
+//!
+//! Why: the scrcpy server gives each new finger the lowest free Android
+//! pointer id. When the aim finger lifts (to re-center, or after resting)
+//! and the joystick or the aim presses again a few ms later, the new finger
+//! gets the same id. If the game sees both in one frame, it thinks the aim
+//! finger jumped there: the view snaps, or pressing W looks up. So a new
+//! finger that would reuse an id freed less than `touch_reuse_ms` ago
+//! waits until that time has passed.
 
 use crate::keymap::Keymap;
 use std::collections::HashSet;
@@ -35,6 +44,18 @@ impl LookState {
 /// One touch to send: (action, pointer id, x, y) in video pixels.
 pub type Touch = (u8, i64, f64, f64);
 
+/// The scrcpy server's limit (PointersState.MAX_POINTERS).
+const MAX_POINTERS: usize = 10;
+
+/// A finger waiting for a free Android pointer id.
+#[derive(Debug)]
+struct Queued {
+    pid: i64,
+    down: (f64, f64),
+    pos: (f64, f64),
+    release: bool,
+}
+
 pub struct KeyMapper {
     pub km: Keymap,
     pub size: (u32, u32),
@@ -49,6 +70,13 @@ pub struct KeyMapper {
     look_id: i64,
     look_pending: (f64, f64),
     stick_down: bool,
+    /// Our fingers that are down on the phone, with the Android pointer id
+    /// the scrcpy server gave each (lowest free one).
+    locals: Vec<(i64, usize)>,
+    freed_at: [f64; MAX_POINTERS],
+    queue: Vec<Queued>,
+    /// Current time in seconds; the caller keeps it up to date.
+    pub now: f64,
 }
 
 impl KeyMapper {
@@ -66,6 +94,55 @@ impl KeyMapper {
             look_id: LOOK_ID,
             look_pending: (0.0, 0.0),
             stick_down: false,
+            locals: Vec::new(),
+            freed_at: [f64::NEG_INFINITY; MAX_POINTERS],
+            queue: Vec::new(),
+            now: 0.0,
+        }
+    }
+
+    fn reuse_gap(&self) -> f64 {
+        self.km.touch_reuse_ms.max(0.0) / 1000.0
+    }
+
+    fn lowest_free(&self) -> Option<usize> {
+        (0..MAX_POINTERS).find(|l| !self.locals.iter().any(|x| x.1 == *l))
+    }
+
+    /// Can a new finger go down now without reusing a just-freed id?
+    fn can_press(&self) -> bool {
+        match self.lowest_free() {
+            Some(l) => self.now - self.freed_at[l] >= self.reuse_gap() - 1e-9,
+            None => true, // the server will refuse it anyway
+        }
+    }
+
+    fn send_down(&mut self, pid: i64, x: f64, y: f64) {
+        if let Some(l) = self.lowest_free() {
+            self.locals.push((pid, l));
+        }
+        self.out.push((DOWN, pid, x, y));
+    }
+
+    fn send_up(&mut self, pid: i64, x: f64, y: f64) {
+        if let Some(i) = self.locals.iter().position(|x| x.0 == pid) {
+            let (_, l) = self.locals.remove(i);
+            self.freed_at[l] = self.now;
+        }
+        self.out.push((UP, pid, x, y));
+    }
+
+    /// Sends fingers that were waiting for a free id, in order.
+    fn flush_queue(&mut self) {
+        while !self.queue.is_empty() && self.can_press() {
+            let q = self.queue.remove(0);
+            self.send_down(q.pid, q.down.0, q.down.1);
+            if q.pos != q.down {
+                self.out.push((MOVE, q.pid, q.pos.0, q.pos.1));
+            }
+            if q.release {
+                self.send_up(q.pid, q.pos.0, q.pos.1);
+            }
         }
     }
 
@@ -86,31 +163,55 @@ impl KeyMapper {
     }
 
     fn down(&mut self, pid: i64, x: f64, y: f64) {
+        if let Some(q) = self.queue.iter_mut().find(|q| q.pid == pid) {
+            // pressed again before it ever reached the phone
+            *q = Queued { pid, down: (x, y), pos: (x, y), release: false };
+            if let Some((_, p)) = self.active.iter_mut().find(|(id, _)| *id == pid) {
+                *p = (x, y);
+            }
+            return;
+        }
         match self.active.iter_mut().find(|(id, _)| *id == pid) {
             Some((_, p)) => {
-                self.out.push((UP, pid, p.0, p.1));
+                let old = *p;
                 *p = (x, y);
+                self.send_up(pid, old.0, old.1);
             }
             None => self.active.push((pid, (x, y))),
         }
-        self.out.push((DOWN, pid, x, y));
+        if self.queue.is_empty() && self.can_press() {
+            self.send_down(pid, x, y);
+        } else {
+            self.queue.push(Queued { pid, down: (x, y), pos: (x, y), release: false });
+        }
     }
 
     fn mv(&mut self, pid: i64, x: f64, y: f64) {
         if let Some((_, p)) = self.active.iter_mut().find(|(id, _)| *id == pid) {
             *p = (x, y);
-            self.out.push((MOVE, pid, x, y));
+            match self.queue.iter_mut().find(|q| q.pid == pid) {
+                Some(q) => q.pos = (x, y),
+                None => self.out.push((MOVE, pid, x, y)),
+            }
         }
     }
 
     fn up(&mut self, pid: i64) {
         if let Some(i) = self.active.iter().position(|(id, _)| *id == pid) {
             let (_, (x, y)) = self.active.remove(i);
-            self.out.push((UP, pid, x, y));
+            match self.queue.iter_mut().find(|q| q.pid == pid) {
+                // still waiting: it goes down and up when its turn comes
+                // (a quick tap must still reach the phone)
+                Some(q) => q.release = true,
+                None => self.send_up(pid, x, y),
+            }
         }
     }
 
     pub fn release_all(&mut self) {
+        // fingers that never reached the phone don't need lifting
+        let queued: Vec<i64> = self.queue.drain(..).map(|q| q.pid).collect();
+        self.active.retain(|(id, _)| !queued.contains(id));
         let ids: Vec<i64> = self.active.iter().map(|(id, _)| *id).collect();
         for pid in ids {
             self.up(pid);
@@ -188,8 +289,15 @@ impl KeyMapper {
         self.look_pending.0 += dx * lk.sens_x * scale;
         self.look_pending.1 += dy * lk.sens_y * scale;
         self.look_last = now;
+        self.now = now;
         if self.look_state == LookState::Idle {
-            self.look_press(now);
+            if self.queue.is_empty() && self.can_press() {
+                self.look_press(now);
+            } else {
+                // a finger id was just freed: press as soon as it's safe
+                self.look_state = LookState::Lifted;
+                self.look_t = f64::NEG_INFINITY;
+            }
         }
         self.flush(now);
     }
@@ -208,7 +316,11 @@ impl KeyMapper {
 
     fn flush(&mut self, now: f64) {
         let Some(lk) = self.km.look.clone() else { return };
-        if self.look_state == LookState::Lifted && now - self.look_t >= lk.recenter_gap_ms / 1000.0 {
+        if self.look_state == LookState::Lifted
+            && now - self.look_t >= lk.recenter_gap_ms / 1000.0
+            && self.queue.is_empty()
+            && self.can_press()
+        {
             self.look_press(now);
         }
         if self.look_state == LookState::Pressed && now - self.look_t >= lk.press_settle_ms / 1000.0 {
@@ -260,6 +372,8 @@ impl KeyMapper {
     /// Call every loop: drives re-centering and lifts the aim finger after
     /// the mouse has rested for a while.
     pub fn tick(&mut self, now: f64) {
+        self.now = now;
+        self.flush_queue();
         self.flush(now);
         let Some(idle_ms) = self.km.look.as_ref().map(|l| l.idle_release_ms) else { return };
         if matches!(self.look_state, LookState::Down | LookState::Lifted)
@@ -274,7 +388,7 @@ impl KeyMapper {
 
     /// True while the aim finger needs fast ticks (timers are running).
     pub fn busy(&self) -> bool {
-        self.look_state != LookState::Idle
+        self.look_state != LookState::Idle || !self.queue.is_empty()
     }
 
     /// Release keys the PC says are no longer down (a lost key-up would
@@ -338,12 +452,18 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let trace: Value =
             serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/mapper_trace.json")).unwrap()).unwrap();
-        let km = crate::keymap::load(&root.join(trace["keymap"].as_str().unwrap())).unwrap();
+        let mut km = crate::keymap::load(&root.join(trace["keymap"].as_str().unwrap())).unwrap();
+        km.touch_reuse_ms = 0.0; // the Python version had no reuse guard
         let mut m = KeyMapper::new(km);
         for (i, step) in trace["steps"].as_array().unwrap().iter().enumerate() {
             let op = step["op"].as_array().unwrap();
             let f = |j: usize| op[j].as_f64().unwrap();
             let mut free = false;
+            if op[0] == "motion" {
+                m.now = f(3);
+            } else if op[0] == "tick" {
+                m.now = f(1);
+            }
             match op[0].as_str().unwrap() {
                 "size" => m.set_size(f(1) as u32, f(2) as u32),
                 "motion" => m.mouse_motion(f(1), f(2), f(3)),
@@ -370,5 +490,86 @@ mod tests {
             assert_eq!(m.look_state.name(), step["state"].as_str().unwrap(), "step {i}");
             m.out.clear();
         }
+    }
+
+    /// Simulates the scrcpy server's pointer ids and checks that no id is
+    /// reused within touch_reuse_ms, whatever the input.
+    #[test]
+    fn never_reuses_a_finger_id_too_soon() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let trace: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/mapper_trace.json")).unwrap()).unwrap();
+        let km = crate::keymap::load(&root.join("keymaps/codm_mp.json")).unwrap();
+        let gap = km.touch_reuse_ms / 1000.0;
+        assert!(gap > 0.0);
+        let mut m = KeyMapper::new(km);
+        let mut server: Vec<(i64, usize)> = Vec::new();
+        let mut freed = [f64::NEG_INFINITY; MAX_POINTERS];
+        let mut downs = 0;
+        let mut t = 0.0;
+        for step in trace["steps"].as_array().unwrap() {
+            let op = step["op"].as_array().unwrap();
+            let f = |j: usize| op[j].as_f64().unwrap();
+            match op[0].as_str().unwrap() {
+                "size" => m.set_size(f(1) as u32, f(2) as u32),
+                "motion" => {
+                    t = f(3);
+                    m.mouse_motion(f(1), f(2), t)
+                }
+                "down" => {
+                    m.now = t;
+                    m.key_down(op[1].as_str().unwrap());
+                }
+                "up" => {
+                    m.now = t;
+                    m.key_up(op[1].as_str().unwrap())
+                }
+                "tick" => {
+                    t = f(1);
+                    m.tick(t)
+                }
+                _ => {}
+            }
+            // the app ticks every few ms between inputs
+            m.tick(t);
+            for &(a, pid, _, _) in &m.out {
+                match a {
+                    DOWN => {
+                        assert!(!server.iter().any(|x| x.0 == pid), "finger {pid} pressed twice");
+                        let l = (0..MAX_POINTERS).find(|l| !server.iter().any(|x| x.1 == *l)).unwrap();
+                        assert!(t - freed[l] >= gap - 1e-9, "id {l} reused after {:.1} ms", (t - freed[l]) * 1000.0);
+                        server.push((pid, l));
+                        downs += 1;
+                    }
+                    UP => {
+                        let i = server.iter().position(|x| x.0 == pid).expect("lifted a finger that isn't down");
+                        freed[server.remove(i).1] = t;
+                    }
+                    _ => assert!(server.iter().any(|x| x.0 == pid), "moved finger {pid} that isn't down"),
+                }
+            }
+            m.out.clear();
+        }
+        assert!(downs > 100);
+    }
+
+    #[test]
+    fn w_during_aim_recenter_waits_for_a_new_finger_id() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let km = crate::keymap::load(&root.join("keymaps/codm_mp.json")).unwrap();
+        let mut m = KeyMapper::new(km);
+        m.set_size(1600, 720);
+        m.mouse_motion(5.0, 0.0, 0.0); // aim finger down (id 0)
+        m.tick(0.02);
+        m.mouse_motion(5000.0, 0.0, 0.02); // hits the edge: lifts
+        assert_eq!(m.look_state, LookState::Lifted);
+        m.out.clear();
+        m.now = 0.021;
+        m.key_down("w"); // would get the aim's id 0 straight away
+        assert!(m.out.is_empty(), "joystick pressed too soon: {:?}", m.out);
+        m.tick(0.02 + 0.035);
+        assert_eq!(m.out.first().map(|t| (t.0, t.1)), Some((DOWN, STICK_ID)));
+        // the joystick's drag reached the phone too
+        assert!(m.out.iter().any(|t| t.0 == MOVE && t.1 == STICK_ID));
     }
 }

@@ -674,12 +674,14 @@ impl App {
                         return;
                     }
                     if self.mode == Mode::Game {
+                        self.mapper.now = self.now();
                         self.held_scancodes.insert(name.clone(), k.scancode);
                         if self.mapper.key_down(&name) {
                             self.set_mode(Mode::Menu);
                         }
                     }
                 } else if self.mode == Mode::Game {
+                    self.mapper.now = self.now();
                     self.held_scancodes.remove(&name);
                     self.mapper.key_up(&name);
                 }
@@ -699,6 +701,7 @@ impl App {
             SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => {
                 let b = unsafe { ev.button };
                 if self.mode == Mode::Game {
+                    self.mapper.now = self.now();
                     if let Some(name) = keys::mouse_name(b.button) {
                         if b.down {
                             if self.mapper.key_down(name) {
@@ -731,6 +734,7 @@ impl App {
             SDL_EVENT_MOUSE_WHEEL => {
                 let w = unsafe { ev.wheel };
                 if self.mode == Mode::Game && w.y != 0.0 {
+                    self.mapper.now = self.now();
                     self.mapper.key_down(if w.y > 0.0 { "wheel_up" } else { "wheel_down" });
                 }
             }
