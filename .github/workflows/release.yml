@@ -1,89 +1,176 @@
 name: Build installer
 
-# A new release is made whenever VERSION in version.py changes on main
+# Every push builds the app on Windows, tests it, builds the installer and
+# installs it on a real Windows machine over the previous release (the way
+# the Update button does). On main, a new version in Cargo.toml is published
+# as release vX.Y.Z; installed apps then show the Update button.
 on:
   push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: write
 
+env:
+  SERVER_VERSION: "5.0.1"
+  SERVER_SHA256: "764eb6f79811d5211fe9df341120882ba9994c7a61b897d7bf3fb662e53bc536"
+
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  app:
+    runs-on: windows-latest
     outputs:
       version: ${{ steps.ver.outputs.version }}
       is_new: ${{ steps.ver.outputs.is_new }}
     steps:
       - uses: actions/checkout@v4
+
       - name: Read version
         id: ver
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          V=$(python3 -c 'import version; print(version.VERSION)')
-          echo "version=$V" >> "$GITHUB_OUTPUT"
-          if gh release view "v$V" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "is_new=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "is_new=true" >> "$GITHUB_OUTPUT"
-          fi
-      - uses: actions/setup-python@v5
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          "version=$v" | Out-File -Append $env:GITHUB_OUTPUT
+          gh release view "v$v" -R $env:GITHUB_REPOSITORY *> $null
+          $new = if ($LASTEXITCODE -eq 0) { "false" } else { "true" }
+          "is_new=$new" | Out-File -Append $env:GITHUB_OUTPUT
+          "version $v, new: $new"
+          exit 0
+
+      - name: FFmpeg (headers, import libs, DLLs)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # newest release-branch build (e.g. ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip)
+          $names = gh release view latest -R BtbN/FFmpeg-Builds --json assets --jq '.assets[].name'
+          $pick = $names | Where-Object { $_ -match '^ffmpeg-n[78]\.[0-9]+-latest-win64-lgpl-shared-[0-9.]+\.zip$' } |
+            Sort-Object { [version]($_ -replace '^ffmpeg-n([0-9.]+)-.*$', '$1') } | Select-Object -Last 1
+          if (!$pick) { throw "no FFmpeg build found" }
+          "Using $pick"
+          gh release download latest -R BtbN/FFmpeg-Builds -p $pick -O ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-dl
+          $dir = (Get-ChildItem ffmpeg-dl -Directory | Select-Object -First 1).FullName
+          "FFMPEG_DIR=$dir" | Out-File -Append $env:GITHUB_ENV
+          "$dir\bin" | Out-File -Append $env:GITHUB_PATH
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -Append $env:GITHUB_ENV
+
+      - uses: actions/cache@v4
         with:
-          python-version: "3.13"
+          path: |
+            ~/.cargo/registry
+            target
+          key: rust-win-${{ hashFiles('Cargo.lock') }}
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Tests (keymapper matches the Python version touch for touch, UHID reports byte for byte)
+        run: cargo test --release
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $out = "dist\CODM PC"
+          New-Item -ItemType Directory -Force "$out\bin" | Out-Null
+          Copy-Item target\release\codm-pc.exe "$out\CODM PC.exe"
+          foreach ($n in "avcodec", "avutil", "swresample") {
+            Copy-Item "$env:FFMPEG_DIR\bin\$n-*.dll" $out
+          }
+          Copy-Item -Recurse keymaps $out
+          Copy-Item icon.ico, README.md $out
+          $srv = "$out\bin\scrcpy-server-v$env:SERVER_VERSION"
+          Invoke-WebRequest "https://github.com/Genymobile/scrcpy/releases/download/v$env:SERVER_VERSION/scrcpy-server-v$env:SERVER_VERSION" -OutFile $srv
+          if ((Get-FileHash $srv -Algorithm SHA256).Hash.ToLower() -ne $env:SERVER_SHA256) { throw "scrcpy server checksum mismatch" }
+          Invoke-WebRequest https://dl.google.com/android/repository/platform-tools-latest-windows.zip -OutFile pt.zip
+          Expand-Archive pt.zip -DestinationPath "$out\bin"
+          Get-ChildItem -Recurse $out | Measure-Object -Property Length -Sum | ForEach-Object { "{0:N1} MB" -f ($_.Sum / 1MB) }
+
+      - name: Smoke test (only the packaged files, on a clean PATH)
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          $p = Start-Process "dist\CODM PC\CODM PC.exe" -ArgumentList "--smoke" -Wait -PassThru
+          Get-Content "$env:APPDATA\CODM PC\codmpc.log"
+          if ($p.ExitCode -ne 0) { throw "smoke test failed: exit $($p.ExitCode)" }
+          Remove-Item -Recurse -Force "$env:APPDATA\CODM PC"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CODM-PC-portable-${{ steps.ver.outputs.version }}
+          path: dist
+
+  installer:
+    needs: app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: CODM-PC-portable-${{ needs.app.outputs.version }}
+          path: stage
       - name: Install NSIS
         run: sudo apt-get update -q && sudo apt-get install -y -q nsis
-      - name: Build
-        run: ./build.sh "${{ steps.ver.outputs.version }}"
+      - name: Build installer
+        run: |
+          V="${{ needs.app.outputs.version }}"
+          mkdir -p dist
+          makensis -V2 -DVERSION="$V" -DSTAGE="$PWD/stage/CODM PC" \
+            -DOUTFILE="$PWD/dist/CODM-PC-Setup-$V.exe" installer/codm-pc.nsi
+          ls -la dist
       - uses: actions/upload-artifact@v4
         with:
           name: installer
           path: dist/*.exe
 
-  # Install it on a real Windows machine and check that everything loads
+  # Install the last release first (a Python v1.x install today), then this
+  # installer over it with /S /UPDATE, exactly like the Update button does
   test-windows:
-    needs: build
+    needs: [app, installer]
     runs-on: windows-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: installer
-      - name: Silent install
+      - name: Install the current release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R $env:GITHUB_REPOSITORY -p "CODM-PC-Setup-*.exe" -D old
+          $old = Get-ChildItem old\*.exe | Select-Object -First 1
+          "Installing $($old.Name)"
+          Start-Process $old.FullName -ArgumentList "/S" -Wait
+          Get-ChildItem "$env:LOCALAPPDATA\Programs\CODM PC" | ForEach-Object { $_.Name }
+          # let the old version write its config.json, like a real user's PC
+          $dir = "$env:LOCALAPPDATA\Programs\CODM PC"
+          if (Test-Path "$dir\python\python.exe") {
+            & "$dir\python\python.exe" -c "import sys; sys.path.insert(0, r'$dir\app'); import codmpc; codmpc.load_config(); print('old config written')"
+          }
+      - name: Update to this build (silent, like the Update button)
         shell: pwsh
         run: |
           $exe = Get-ChildItem CODM-PC-Setup-*.exe | Select-Object -First 1
           Start-Process $exe.FullName -ArgumentList "/S" -Wait
-          if (!(Test-Path "$env:LOCALAPPDATA\Programs\CODM PC\python\pythonw.exe")) { throw "not installed" }
-      - name: Smoke test
+          $dir = "$env:LOCALAPPDATA\Programs\CODM PC"
+          Get-ChildItem $dir | ForEach-Object { $_.Name }
+          if (!(Test-Path "$dir\CODM PC.exe")) { throw "not installed" }
+          if (Test-Path "$dir\python") { throw "old Python files left behind" }
+          $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\CODM PC.lnk")
+          "Start menu shortcut -> $($lnk.TargetPath)"
+          if ($lnk.TargetPath -ne "$dir\CODM PC.exe") { throw "shortcut points to $($lnk.TargetPath)" }
+      - name: Smoke test (installed, reads the old version's settings)
         shell: pwsh
         run: |
-          $dir = "$env:LOCALAPPDATA\Programs\CODM PC"
-          & "$dir\python\python.exe" -c @"
-          import sys, os
-          sys.path.insert(0, r'$dir\app')
-          os.environ['SDL_VIDEODRIVER'] = 'dummy'
-          import numpy, av, pygame, sounddevice
-          av.CodecContext.create('h264', 'r'); av.CodecContext.create('hevc', 'r')
-          import importlib, glob
-          for f in sorted(glob.glob(os.path.join(r'$dir\app', '*.py'))):
-              importlib.import_module(os.path.basename(f)[:-3])
-          import device, codmpc, home, keymapper, updater, version
-          from editor import Editor
-          class FakePhone: video_size = (1600, 720); alive = False; device_name = 'x'
-          codmpc.App(codmpc.load_config(), codmpc.keymap_full_path('keymaps/codm_mp.json'), FakePhone())
-          print('version', version.VERSION, 'data dir', device.DATA_DIR)
-          print('adb', device.find_adb(''))
-          print('server', device.ensure_server())
-          cfg = codmpc.load_config()
-          print('keymap', codmpc.keymap_full_path(cfg['keymap']), os.path.isfile(codmpc.keymap_full_path(cfg['keymap'])))
-          print('SMOKE OK')
-          "@
-          if ($LASTEXITCODE -ne 0) { throw "smoke test failed" }
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          $p = Start-Process "$env:LOCALAPPDATA\Programs\CODM PC\CODM PC.exe" -ArgumentList "--smoke" -Wait -PassThru
+          Get-Content "$env:APPDATA\CODM PC\codmpc.log"
+          if ($p.ExitCode -ne 0) { throw "smoke test failed: exit $($p.ExitCode)" }
 
   release:
-    needs: [build, test-windows]
-    if: needs.build.outputs.is_new == 'true' && github.ref == 'refs/heads/main'
+    needs: [app, installer, test-windows]
+    if: needs.app.outputs.is_new == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -93,7 +180,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          V="${{ needs.build.outputs.version }}"
+          V="${{ needs.app.outputs.version }}"
           gh release create "v$V" CODM-PC-Setup-*.exe -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "CODM PC $V" \
             --notes "Download CODM-PC-Setup and run it. Already installed? Click Update in the app."

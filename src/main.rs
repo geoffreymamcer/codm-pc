@@ -7,6 +7,7 @@ mod app;
 mod audio;
 mod config;
 mod decoder;
+mod editor;
 mod gfx;
 mod hid;
 mod home;
@@ -15,6 +16,7 @@ mod keys;
 mod mapper;
 mod paths;
 mod phone;
+mod updater;
 
 use sdl3_sys::everything::*;
 use std::ffi::CString;

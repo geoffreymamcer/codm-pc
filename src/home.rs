@@ -59,7 +59,7 @@ pub struct Home {
     pub busy: Arc<Mutex<String>>,
     pub error: String,
     pub update_text: Arc<Mutex<String>>,
-    pub update: Arc<Mutex<Option<(String, String)>>>,
+    pub update: Arc<Mutex<Option<crate::updater::Release>>>,
     hits: Vec<(f32, f32, f32, f32, Action, bool)>,
 }
 
@@ -172,8 +172,8 @@ impl Home {
         let upd_text = self.update_text.lock().unwrap().clone();
         let (tw, _) = g.measure(&upd_text, 14.0);
         g.text(&upd_text, w - tw - 40.0 * u, 88.0 * u, 14.0, MUTED, false);
-        let update = self.update.lock().unwrap().clone();
-        if let Some((ver, _)) = update {
+        let update = self.update.lock().unwrap().as_ref().map(|r| r.version.clone());
+        if let Some(ver) = update {
             self.button(g, &format!("Update to {ver}"), (w - 240.0 * u, 34.0 * u, 200.0 * u, 44.0 * u), Action::Update, false, idle, mouse);
         }
 

@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "codm-pc"
-version = "2.0.0-alpha.1"
+version = "2.0.0"
 dependencies = [
  "ffmpeg-sys-next",
  "fontdue",

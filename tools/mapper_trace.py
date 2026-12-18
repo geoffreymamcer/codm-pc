@@ -2,9 +2,11 @@
 sequence, so the Rust port can be checked against it touch for touch.
 
     python3 tools/mapper_trace.py > tests/fixtures/mapper_trace.json
+
+(keymapper.py is the Python version, kept in python/ for this.)
 """
 import json, os, random, sys
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 from keymapper import KeyMapper, load_keymap
 
 random.seed(7)

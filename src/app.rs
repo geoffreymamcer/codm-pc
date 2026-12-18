@@ -13,6 +13,7 @@ use crate::adb::{Adb, find_adb};
 use crate::audio::AudioPlayer;
 use crate::config::{self, Config};
 use crate::gfx::{Gfx, Rgba};
+use crate::editor::{self, Editor, View};
 use crate::hid::HidBridge;
 use crate::home::{self, Home};
 use crate::keymap::{self, Keymap};
@@ -27,7 +28,7 @@ const WHITE: Rgba = (255, 255, 255, 255);
 
 const HELP_LINES: [&str; 4] = [
     "`  game mode on/off (locks the mouse)",
-    "F1 show buttons   F3 help   F4 delay/fps",
+    "F1 show buttons   F2 edit layout   F3 help   F4 delay/fps",
     "F5/F6 look speed -/+   F7 next profile   F8 phone screen off/on",
     "F11 fullscreen   Esc / right click (menu mode) = Back",
 ];
@@ -42,6 +43,7 @@ enum Screen {
 enum Mode {
     Menu,
     Game,
+    Edit,
 }
 
 struct Wake(u32);
@@ -69,12 +71,15 @@ pub struct App {
     home: Home,
     adb: Option<Adb>,
     wifi: Option<Receiver<Result<String, String>>>,
+    updating: Option<Receiver<Result<(), String>>>,
     hid: Option<HidBridge>,
     hid_rest: (f64, f64),
     /// From the app watcher: the app in front on the phone, and a profile
     /// linked to it that should be switched to.
     watch: Arc<Mutex<(String, Option<PathBuf>)>>,
     mouse: (f32, f32),
+    editor: Editor,
+    start_edit: bool,
     audio: Option<Arc<AudioPlayer>>,
     wake_type: u32,
     mode: Mode,
@@ -184,6 +189,21 @@ impl App {
             Err(e) => (None, e),
         };
         home.start_scanning(adb.clone(), adb_err, cfg.serial.clone());
+        {
+            let text = home.update_text.clone();
+            let update = home.update.clone();
+            std::thread::spawn(move || match crate::updater::check() {
+                Ok(Some(r)) => {
+                    *text.lock().unwrap() = format!("Version {} is available", r.version);
+                    *update.lock().unwrap() = Some(r);
+                }
+                Ok(None) => *text.lock().unwrap() = format!("You have the latest version ({})", crate::VERSION),
+                Err(e) => {
+                    log!("Update check failed: {e}");
+                    *text.lock().unwrap() = format!("Version {} (couldn't check for updates)", crate::VERSION);
+                }
+            });
+        }
         let now = Instant::now();
         App {
             window,
@@ -198,10 +218,13 @@ impl App {
             home,
             adb,
             wifi: None,
+            updating: None,
             hid: None,
             hid_rest: (0.0, 0.0),
             watch: Arc::new(Mutex::new((String::new(), None))),
             mouse: (0.0, 0.0),
+            editor: Editor::default(),
+            start_edit: false,
             audio,
             wake_type,
             mode: Mode::Menu,
@@ -300,6 +323,13 @@ impl App {
             }
             self.passthrough_down = false;
         }
+        if self.mode == Mode::Edit && mode != Mode::Edit && self.editor.dirty {
+            self.save_keymap();
+        }
+        if mode == Mode::Edit {
+            self.editor.reset();
+            self.run_editor_cmds();
+        }
         self.mode = mode;
         let game = mode == Mode::Game;
         if game {
@@ -307,6 +337,7 @@ impl App {
         }
         unsafe { SDL_SetWindowRelativeMouseMode(self.window, game) };
         match mode {
+            Mode::Edit => self.say("Edit layout: click a control to set its key, drag to move", 3.0),
             Mode::Game if self.hid.is_some() => {
                 self.say("PHONE KEYMAPPER: mouse and keyboard go to the phone. F12 = mouse back", 3.0)
             }
@@ -316,12 +347,100 @@ impl App {
     }
 
     fn save_keymap(&mut self) {
-        if let Err(e) = keymap::save(&self.mapper.km, &self.keymap_path) {
-            self.say(&format!("Could not save: {e}"), 4.0);
+        match keymap::save(&self.mapper.km, &self.keymap_path) {
+            Ok(()) => {
+                self.editor.dirty = false;
+                let f = self.keymap_path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+                self.say(&format!("Saved {f}"), 2.5);
+            }
+            Err(e) => self.say(&format!("Could not save: {e}"), 4.0),
         }
     }
 
+    fn run_editor_cmds(&mut self) {
+        let cmds = std::mem::take(&mut self.editor.cmds);
+        for c in cmds {
+            match c {
+                editor::Cmd::Say(t, secs) => self.say(&t, secs),
+                editor::Cmd::Save => self.save_keymap(),
+                editor::Cmd::NextProfile => self.next_profile(),
+                editor::Cmd::NewProfile => self.new_profile(),
+                editor::Cmd::BindToCurrentApp => self.bind_profile_to_current_app(),
+                editor::Cmd::Done => self.set_mode(Mode::Menu),
+                editor::Cmd::StartTextInput => unsafe {
+                    SDL_StartTextInput(self.window);
+                },
+                editor::Cmd::StopTextInput => unsafe {
+                    SDL_StopTextInput(self.window);
+                },
+            }
+        }
+        // the keymap may have changed: the mapper must not keep stale fingers
+        self.send_touches();
+    }
+
+    fn new_profile(&mut self) {
+        if self.editor.dirty {
+            self.save_keymap();
+        }
+        let dir = crate::paths::keymaps_dir();
+        let mut n = 1;
+        while dir.join(format!("profile_{n}.json")).exists() {
+            n += 1;
+        }
+        let path = dir.join(format!("profile_{n}.json"));
+        let mut km = self.mapper.km.clone(); // start from a copy of the current one
+        km.name = format!("Profile {n}");
+        km.apps = Some(Vec::new());
+        if let Err(e) = keymap::save(&km, &path) {
+            self.say(&format!("Could not make a profile: {e}"), 4.0);
+            return;
+        }
+        self.switch_profile_quiet(path, false);
+        self.editor.start_rename(&self.mapper.km, editor::RenameTarget::Profile);
+        self.run_editor_cmds();
+        self.say("New profile made from this one. Type a name, then Enter.", 4.0);
+    }
+
+    fn bind_profile_to_current_app(&mut self) {
+        let cur = self.watch.lock().unwrap().0.clone();
+        if cur.is_empty() {
+            self.say("Don't know which app is open on the phone yet", 2.5);
+            return;
+        }
+        let apps = self.mapper.km.apps.get_or_insert_with(Vec::new);
+        if !apps.contains(&cur) {
+            apps.push(cur.clone());
+        }
+        // one app belongs to one profile: take it away from the others
+        for f in keymap::profiles() {
+            if f == self.keymap_path {
+                continue;
+            }
+            if let Ok(mut other) = keymap::load(&f) {
+                if let Some(a) = other.apps.as_mut() {
+                    if let Some(i) = a.iter().position(|x| *x == cur) {
+                        a.remove(i);
+                        let _ = keymap::save(&other, &f);
+                    }
+                }
+            }
+        }
+        self.editor.dirty = true;
+        self.say(&format!("This profile now opens by itself for {cur}"), 2.5);
+    }
+
     fn switch_profile(&mut self, path: PathBuf) {
+        self.switch_profile_quiet(path, true);
+    }
+
+    fn switch_profile_quiet(&mut self, path: PathBuf, announce: bool) {
+        if path == self.keymap_path {
+            return;
+        }
+        if self.editor.dirty {
+            self.save_keymap();
+        }
         match keymap::load(&path) {
             Ok(km) => {
                 self.mapper.set_keymap(km);
@@ -333,8 +452,14 @@ impl App {
                     .unwrap_or_else(|_| path.to_string_lossy().to_string());
                 self.cfg.keymap = rel;
                 config::save(&self.cfg);
-                let name = self.mapper.km.name.clone();
-                self.say(&format!("Profile: {name}"), 2.5);
+                self.editor.reset();
+                self.editor.undo_stack.clear();
+                self.editor.dirty = false;
+                self.run_editor_cmds();
+                if announce {
+                    let name = self.mapper.km.name.clone();
+                    self.say(&format!("Profile: {name}"), 2.5);
+                }
             }
             Err(e) => self.say(&format!("Could not load profile: {e}"), 4.0),
         }
@@ -350,6 +475,7 @@ impl App {
         if next != self.keymap_path {
             self.switch_profile(next);
         }
+        self.watch.lock().unwrap().1 = None; // your pick wins over the app watcher
     }
 
     // ------------------------------------------------------------ events
@@ -370,7 +496,10 @@ impl App {
                 return true;
             }
         }
-        if name == self.mapper.km.toggle_key {
+        if self.mode == Mode::Edit && self.editor.capturing_keys() {
+            return false;
+        }
+        if name == self.mapper.km.toggle_key && self.mode != Mode::Edit {
             if self.phone.is_some() {
                 self.set_mode(if self.mode == Mode::Game { Mode::Menu } else { Mode::Game });
             }
@@ -378,7 +507,7 @@ impl App {
         }
         match sc {
             SDL_SCANCODE_F1 => self.show_overlay = !self.show_overlay,
-            SDL_SCANCODE_F2 => self.say("The layout editor comes in the next test build (use v1.4.0 for now)", 4.0),
+            SDL_SCANCODE_F2 => self.set_mode(if self.mode == Mode::Edit { Mode::Menu } else { Mode::Edit }),
             SDL_SCANCODE_F3 => self.show_help = !self.show_help,
             SDL_SCANCODE_F4 => self.show_debug = !self.show_debug,
             SDL_SCANCODE_F5 | SDL_SCANCODE_F6 => {
@@ -390,7 +519,7 @@ impl App {
                 self.save_keymap();
                 self.say(&format!("Look speed {s:.2} (saved)"), 2.5);
             }
-            SDL_SCANCODE_F7 => self.next_profile(),
+            SDL_SCANCODE_F7 if self.mode != Mode::Edit => self.next_profile(),
             SDL_SCANCODE_F8 => {
                 self.screen_on = !self.screen_on;
                 if let Some(p) = self.phone.as_ref() {
@@ -468,6 +597,53 @@ impl App {
                 _ => {}
             }
             self.flush_hid();
+            return;
+        }
+        if self.mode == Mode::Edit {
+            let v = View { r: self.video_rect() };
+            match ty {
+                SDL_EVENT_QUIT => self.quit = true,
+                SDL_EVENT_KEY_DOWN => {
+                    let k = unsafe { ev.key };
+                    if k.repeat && self.editor.rename.is_none() {
+                        return;
+                    }
+                    let name = keys::key_name(k.key, k.scancode);
+                    if !self.global_key(&name, k.scancode) && self.mode == Mode::Edit {
+                        let ctrl = k.r#mod.0 & SDL_KMOD_CTRL.0 != 0;
+                        self.editor.key_down(&mut self.mapper.km, &name, ctrl);
+                    }
+                }
+                SDL_EVENT_TEXT_INPUT => {
+                    let t = unsafe { ev.text };
+                    if !t.text.is_null() {
+                        let text = unsafe { std::ffi::CStr::from_ptr(t.text) }.to_string_lossy().to_string();
+                        self.editor.text_input(&text);
+                    }
+                }
+                SDL_EVENT_MOUSE_BUTTON_DOWN => {
+                    let b = unsafe { ev.button };
+                    let pos = self.to_pixels(b.x, b.y);
+                    self.mouse = pos;
+                    self.editor.mouse_down(&mut self.mapper.km, &v, b.button, pos);
+                }
+                SDL_EVENT_MOUSE_BUTTON_UP => {
+                    let b = unsafe { ev.button };
+                    self.editor.mouse_up(b.button);
+                }
+                SDL_EVENT_MOUSE_MOTION => {
+                    let pos = self.mouse;
+                    self.editor.mouse_motion(&mut self.mapper.km, &v, pos);
+                }
+                SDL_EVENT_MOUSE_WHEEL => {
+                    let w = unsafe { ev.wheel };
+                    if w.y != 0.0 {
+                        self.editor.wheel(&mut self.mapper.km, &v, w.y > 0.0);
+                    }
+                }
+                _ => {}
+            }
+            self.run_editor_cmds();
             return;
         }
         match ty {
@@ -613,25 +789,32 @@ impl App {
             self.gfx.text(hint, ((ww - hw) / 2.0).max(10.0), wh / 2.0 + 16.0, 14.0, (170, 170, 180, 255), false);
         }
         if self.phone.is_some() {
-            if self.show_overlay {
-                self.draw_overlay(r);
+            if self.mode == Mode::Edit || self.show_overlay {
+                let v = View { r };
+                let cur = self.watch.lock().unwrap().0.clone();
+                let toast_on = !self.toast.0.is_empty() && Instant::now() < self.toast.1;
+                let km = self.mapper.km.clone();
+                self.editor.draw(&mut self.gfx, &km, &v, self.mode != Mode::Edit, &cur, toast_on);
             }
             if self.show_debug {
                 self.draw_debug(r);
             }
             let mut y = 8.0;
-            if self.show_help {
+            if self.show_help && self.mode != Mode::Edit {
                 for line in HELP_LINES {
                     let (_, h) = self.gfx.text(line, 10.0, y, 14.0, WHITE, true);
                     y += h + 2.0;
                 }
             }
-            let (badge, col) = match self.mode {
-                Mode::Game => ("GAME", (60, 200, 90, 255)),
-                Mode::Menu => ("MENU", (200, 200, 60, 255)),
+            let badge = match self.mode {
+                Mode::Game => Some(("GAME", (60, 200, 90, 255))),
+                Mode::Menu => Some(("MENU", (200, 200, 60, 255))),
+                Mode::Edit => None,
             };
-            let (bw, _) = self.gfx.measure(badge, 18.0);
-            self.gfx.text(badge, ww - bw - 16.0, 8.0, 18.0, col, true);
+            if let Some((badge, col)) = badge {
+                let (bw, _) = self.gfx.measure(badge, 18.0);
+                self.gfx.text(badge, ww - bw - 16.0, 8.0, 18.0, col, true);
+            }
         }
         if !self.toast.0.is_empty() && Instant::now() < self.toast.1 {
             let t = self.toast.0.clone();
@@ -639,62 +822,6 @@ impl App {
         }
         self.gfx.present();
         self.last_draw = Instant::now();
-    }
-
-    fn short_key(key: &str) -> String {
-        match key {
-            "mouse_left" => "LMB".into(),
-            "mouse_right" => "RMB".into(),
-            "mouse_middle" => "MMB".into(),
-            "mouse_x1" => "M4".into(),
-            "mouse_x2" => "M5".into(),
-            "wheel_up" => "WhUp".into(),
-            "wheel_down" => "WhDn".into(),
-            "left ctrl" => "Ctrl".into(),
-            "left shift" => "Shift".into(),
-            "left alt" => "Alt".into(),
-            "space" => "Space".into(),
-            "escape" => "Esc".into(),
-            "tab" => "Tab".into(),
-            "return" => "Enter".into(),
-            "caps lock" => "Caps".into(),
-            "" => "-".into(),
-            k if k.chars().count() == 1 => k.to_uppercase(),
-            k => k.to_string(),
-        }
-    }
-
-    fn draw_overlay(&mut self, r: SDL_FRect) {
-        let to_win = |p: [f64; 2]| (r.x + p[0] as f32 * r.w, r.y + p[1] as f32 * r.h);
-        let km = self.mapper.km.clone();
-        if let Some(js) = km.joystick.as_ref() {
-            let (x, y) = to_win(js.center);
-            let rad = js.radius as f32 * r.h;
-            self.gfx.disc(x, y, rad, (80, 160, 255, 50));
-            self.gfx.circle(x, y, rad, 2.0, (80, 160, 255, 220));
-            let label = format!("{}{}{}{}", Self::short_key(&js.up), Self::short_key(&js.left), Self::short_key(&js.down), Self::short_key(&js.right));
-            let (tw, th) = self.gfx.measure(&label, 13.0);
-            self.gfx.text(&label, x - tw / 2.0, y - th / 2.0, 13.0, WHITE, true);
-        }
-        if let Some(lk) = km.look.as_ref() {
-            let (x, y) = to_win(lk.anchor);
-            self.gfx.circle(x, y, lk.radius as f32 * r.h, 1.0, (255, 90, 90, 120));
-            self.gfx.disc(x, y, 5.0, (255, 90, 90, 220));
-        }
-        for b in &km.buttons {
-            let (x, y) = to_win(b.pos);
-            let rad = (b.size as f32 * r.h).max(8.0);
-            let col = match b.mode.as_str() {
-                "free_mouse" => (70, 220, 120, 255),
-                "tap" => (255, 255, 255, 255),
-                _ => (255, 170, 40, 255),
-            };
-            self.gfx.disc(x, y, rad, (col.0, col.1, col.2, 45));
-            self.gfx.circle(x, y, rad, 2.0, col);
-            let label = Self::short_key(&b.key);
-            let (tw, th) = self.gfx.measure(&label, 13.0);
-            self.gfx.text(&label, x - tw / 2.0, y - th / 2.0, 13.0, WHITE, true);
-        }
     }
 
     fn draw_debug(&mut self, r: SDL_FRect) {
@@ -783,7 +910,10 @@ impl App {
     fn home_action(&mut self, a: home::Action) {
         let busy = !self.home.busy.lock().unwrap().is_empty();
         match a {
-            home::Action::Play | home::Action::EditLayout if !busy => self.start_connecting(),
+            home::Action::Play | home::Action::EditLayout if !busy => {
+                self.start_edit = a == home::Action::EditLayout;
+                self.start_connecting();
+            }
             home::Action::Wifi if !busy => self.start_wifi(),
             home::Action::OpenFolder => {
                 let dir = crate::paths::data_dir();
@@ -792,7 +922,7 @@ impl App {
                     log!("Settings folder: {} ({e})", dir.display());
                 }
             }
-            home::Action::Update => {}
+            home::Action::Update if !busy => self.start_update(),
             home::Action::Setting(key) if !busy => {
                 home::cycle(&mut self.cfg, key);
                 if key == "keymap" {
@@ -804,6 +934,45 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn start_update(&mut self) {
+        let Some(rel) = self.home.update.lock().unwrap().take() else { return };
+        self.home.error.clear();
+        let busy = self.home.busy.clone();
+        *busy.lock().unwrap() = "Downloading update...".into();
+        let (tx, rx) = channel();
+        let wake = Wake(self.wake_type);
+        let adb = self.adb.clone();
+        std::thread::spawn(move || {
+            let res = crate::updater::download_and_run(&rel, |f| {
+                *busy.lock().unwrap() = format!("Downloading update... {}%", (f * 100.0).min(100.0) as u32);
+            });
+            if res.is_ok() {
+                *busy.lock().unwrap() = "Installing update, the app will reopen...".into();
+                // let the installer replace adb.exe
+                if let Some(a) = adb {
+                    let _ = a.run_opts(&["kill-server"], false, Duration::from_secs(5), false);
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            let _ = tx.send(res);
+            wake.push();
+        });
+        self.updating = Some(rx);
+    }
+
+    fn poll_update(&mut self) {
+        let Some(rx) = self.updating.as_ref() else { return };
+        let Ok(res) = rx.try_recv() else { return };
+        self.updating = None;
+        match res {
+            Ok(()) => self.quit = true,
+            Err(e) => {
+                self.home.busy.lock().unwrap().clear();
+                self.home.error = format!("Update failed: {e}");
+            }
         }
     }
 
@@ -900,6 +1069,9 @@ impl App {
                 } else {
                     self.say("Menu mode. Open a match, then press ` for game mode.", 5.0);
                 }
+                if self.start_edit {
+                    self.set_mode(Mode::Edit);
+                }
             }
             Err(e) => {
                 log!("ERROR: {e}");
@@ -960,8 +1132,11 @@ impl App {
     }
 
     fn end_session(&mut self) {
-        if self.mode == Mode::Game {
+        if self.mode != Mode::Menu {
             self.set_mode(Mode::Menu);
+        }
+        if self.editor.dirty {
+            self.save_keymap();
         }
         self.mapper.release_all();
         self.send_touches();
@@ -1013,6 +1188,7 @@ impl App {
             }
             self.poll_connecting();
             self.poll_wifi();
+            self.poll_update();
             if self.screen == Screen::Home {
                 self.update_scale();
                 let mouse = self.mouse;
