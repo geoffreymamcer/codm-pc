@@ -6,3 +6,4 @@ build/
 dist/
 config.json
 codmpc.log
+/target

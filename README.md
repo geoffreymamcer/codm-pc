@@ -2,11 +2,11 @@
 
 Our own app for playing CODM on your Infinix Note 10 Pro from the PC. It mirrors the phone into a window and turns your keyboard and mouse into multi-touch. Every button can be moved and rebound inside the app, no JSON editing needed.
 
-Under the hood it uses only the small scrcpy *server* that runs on the phone (the app downloads it by itself). The window, video, keymapper and editor are all ours, in about 1100 lines of Python you can change.
+Under the hood it uses only the small scrcpy *server* that runs on the phone. The window, video, keymapper and editor are all ours. Since v2.0 the app is written in Rust: one small program with no garbage-collector pauses, video decoded on the graphics card and drawn there directly, for the lowest delay we can get on the PC side.
 
 ## Install (Windows)
 
-1. Download **CODM-PC-Setup-x.y.z.exe** from [Releases](https://github.com/geoffreymamcer/codm-pc/releases/latest) and run it. Nothing else to install: Python, adb and everything else are inside.
+1. Download **CODM-PC-Setup-x.y.z.exe** from [Releases](https://github.com/geoffreymamcer/codm-pc/releases/latest) and run it. Nothing else to install: adb and everything else are inside.
    Windows may show "Windows protected your PC" because the installer isn't signed: click **More info > Run anyway**.
 2. Open **CODM PC** from the desktop or Start menu.
 3. On the phone, keep **USB debugging** on and plug in USB. Tap **Allow** if the phone asks.
@@ -41,7 +41,7 @@ App keys, in any mode:
 | F2 | Layout editor (press again to save and leave) |
 | F7 | Next profile |
 | F3 | Show or hide help |
-| F4 | Debug overlay: fps, the PC-side delay (decode, resize, to screen), where each finger is touching, which keys are held |
+| F4 | Debug overlay: fps, the PC-side delay (decode, upload to the graphics card, to screen), where each finger is touching, which keys are held |
 | F5 / F6 | Look speed down / up (saved right away) |
 | F8 | Turn the phone's own screen off to save battery (mirroring keeps working) |
 | F11 | Fullscreen |
@@ -84,14 +84,14 @@ Game sound plays on the PC by default and the phone goes quiet. This needs Andro
 
 ## Advanced settings (`config.json`)
 
-Most settings are on the home window. The rest are in `config.json`, which **Open settings folder** opens.
+Most settings are on the home window. The rest are in `config.json`, which **Settings folder** opens.
 
 | Setting | Meaning |
 |---|---|
 | `max_size` | `0` = the phone's full 2460x1080 (default). If the phone's encoder can't handle it, the app steps down to 2560, 1920... by itself. Set 1920 or 1600 only if the video lags. |
 | `bit_rate` | Video quality. 16000000 (default) for USB. Try 8000000 on Wi-Fi. |
 | `codec` | `h264` (default) or `h265`. H.265 is sharper at the same bit rate if the phone supports it. |
-| `scale_filter` | How the picture is resized to the window: `LANCZOS` (sharpest, default), `BICUBIC`, `BILINEAR` (fastest). |
+| `vsync` | `false` (default) shows each frame the moment it arrives, for the lowest delay. Set `true` if you see tearing lines. |
 | `pc_audio` | `true` = game sound on the PC (default). |
 | `phone_audio` | `true` = also keep sound on the phone (Android 13+). |
 | `audio_buffer_ms` | Sound buffer. Lower = more in sync, higher = no crackle. |
@@ -135,7 +135,7 @@ Three things make mirrored games look pixelated, and the app handles all of them
 
 1. **Low mirror resolution.** Most tools send 1280 or 1600 wide. We send the phone's full 2460x1080 by default.
 2. **Low bit rate.** We use 16 Mbps (twice scrcpy's default), so movement doesn't smear into blocks.
-3. **Windows display scaling.** At 125% or 150% scaling, Windows quietly stretches the window, which blurs everything. The app turns that off for itself, so one video pixel lands on one screen pixel. Resizing uses bicubic, which is sharp and fast (set `scale_filter` to `LANCZOS` for a touch sharper at some fps cost).
+3. **Windows display scaling.** At 125% or 150% scaling, Windows quietly stretches the window, which blurs everything. The app turns that off for itself, so one video pixel lands on one screen pixel. The graphics card does the resizing.
 
 For the sharpest picture, press **F11** for fullscreen. The window title shows the resolution and codec the phone is actually sending.
 
@@ -151,15 +151,22 @@ For the sharpest picture, press **F11** for fullscreen. The window title shows t
 
 ## Making a new release (for the developer)
 
-Bump `VERSION` in `version.py` and push to main. GitHub Actions builds the installer on Linux, installs and tests it on Windows, and publishes it as a release. Installed apps then show the Update button.
+Bump `version` in `Cargo.toml` and push to main. GitHub Actions builds the app on Windows, runs the tests, builds the installer, installs it over the previous release on a Windows machine, and publishes it as a release. Installed apps then show the Update button. Pushes to other branches run the same checks and upload a portable zip (Actions > the run > Artifacts) without releasing anything.
+
+To build it yourself: `cargo build --release` with Rust, CMake, LLVM (for bindgen) and an FFmpeg 7 or 8 shared build in `FFMPEG_DIR`. `cargo test` checks the keymapper against the Python version touch for touch. `tools/fake_phone.py` stands in for adb and the phone, so the whole app can be tried without a phone.
 
 ## Files
 
-- `codmpc.py`: window, modes, layout editor
-- `keymapper.py`: keys and mouse to touches (joystick, aim finger, buttons)
-- `audio.py`: plays the phone's sound on the PC
-- `home.py`: the home window
-- `updater.py`: one-click updates from GitHub Releases
-- `build.sh`, `installer/`: builds the Windows installer
-- `device.py`: adb, the scrcpy server on the phone, video decoding, touch messages
+- `src/main.rs`: start-up, window and renderer
+- `src/app.rs`: the window's modes (menu, game, edit), drawing, the F keys
+- `src/home.rs`: the home window, settings, Wi-Fi setup
+- `src/mapper.rs`: keys and mouse to touches (joystick, aim finger, buttons)
+- `src/editor.rs`: the layout editor
+- `src/phone.rs`, `src/adb.rs`: adb, the scrcpy server on the phone, touch messages
+- `src/decoder.rs`, `src/gfx.rs`: video decoding (FFmpeg, on the graphics card) and drawing (SDL3)
+- `src/audio.rs`: plays the phone's sound on the PC
+- `src/hid.rs`: Phone keymapper mode (USB keyboard and mouse on the phone)
+- `src/updater.rs`: one-click updates from GitHub Releases
+- `installer/`: the Windows installer
 - `keymaps/codm_mp.json`: your layout
+- `python/`: the Python version (v1.x), kept for reference
