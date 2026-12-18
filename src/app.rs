@@ -95,6 +95,12 @@ pub struct App {
     // stats
     shown: u64,
     loops: u64,
+    events: u64,
+    /// Mouse motion not yet turned into touches: sent at most every 2 ms,
+    /// like the Python version, so a fast gaming mouse doesn't flood the
+    /// phone with thousands of touch moves a second.
+    motion_acc: (f64, f64),
+    motion_sent: Instant,
     stats: String,
     stats_t: Instant,
     stats_prev: (u64, u64, u64),
@@ -239,6 +245,9 @@ impl App {
             epoch: now,
             shown: 0,
             loops: 0,
+            events: 0,
+            motion_acc: (0.0, 0.0),
+            motion_sent: now,
             stats: String::new(),
             stats_t: now,
             stats_prev: (0, 0, 0),
@@ -310,6 +319,7 @@ impl App {
     }
 
     fn set_mode(&mut self, mode: Mode) {
+        self.motion_acc = (0.0, 0.0);
         self.mapper.release_all();
         self.send_touches();
         if let Some(h) = self.hid.as_mut() {
@@ -1178,14 +1188,28 @@ impl App {
                 33
             };
             let mut motion = (0.0f64, 0.0f64);
-            unsafe {
-                if SDL_WaitEventTimeout(&mut ev, timeout) {
+            let waited = Instant::now();
+            let got = unsafe { SDL_WaitEventTimeout(&mut ev, timeout) };
+            if got {
+                self.handle_event(&ev, &mut motion);
+                self.events += 1;
+                while unsafe { SDL_PollEvent(&mut ev) } {
                     self.handle_event(&ev, &mut motion);
-                    while SDL_PollEvent(&mut ev) {
-                        self.handle_event(&ev, &mut motion);
-                    }
+                    self.events += 1;
                 }
+            } else if waited.elapsed() < Duration::from_micros(300) {
+                // the wait came back at once (seen on some Windows PCs): don't
+                // spin a CPU core, wait 1 ms instead
+                std::thread::sleep(Duration::from_millis(1));
             }
+            self.motion_acc.0 += motion.0;
+            self.motion_acc.1 += motion.1;
+            let motion = if self.motion_acc != (0.0, 0.0) && self.motion_sent.elapsed() >= Duration::from_millis(2) {
+                self.motion_sent = Instant::now();
+                std::mem::take(&mut self.motion_acc)
+            } else {
+                (0.0, 0.0)
+            };
             self.poll_connecting();
             self.poll_wifi();
             self.poll_update();
@@ -1291,12 +1315,14 @@ impl App {
             .unwrap_or((0, 0));
         let (pd, ps, pk) = self.stats_prev;
         self.stats = format!(
-            "video in {:.0} fps   shown {:.0} fps   skipped {:.0}/s   input loop {:.0} Hz",
+            "video in {:.0} fps   shown {:.0} fps   skipped {:.0}/s   input loop {:.0} Hz   events {:.0}/s",
             decoded.saturating_sub(pd) as f64 / dt,
             self.shown.saturating_sub(ps) as f64 / dt,
             skipped.saturating_sub(pk) as f64 / dt,
-            self.loops as f64 / dt
+            self.loops as f64 / dt,
+            self.events as f64 / dt
         );
+        self.events = 0;
         self.stats_prev = (decoded, self.shown, skipped);
         self.stats_t = Instant::now();
         self.loops = 0;
