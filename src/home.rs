@@ -151,6 +151,7 @@ impl Home {
         let u = g.scale;
         let (w, h) = g.output_size();
         g.clear(BG);
+        g.ui = true;
         g.text("CODM PC", 40.0 * u, 26.0 * u, 40.0, ACCENT, false);
         g.text(&format!("v{}", crate::VERSION), 40.0 * u, 80.0 * u, 14.0, MUTED, false);
 
@@ -199,6 +200,7 @@ impl Home {
         } else {
             g.text("In game: ` = lock mouse,  F2 = edit layout,  F7 = next profile,  F3 = help", 40.0 * u, y, 14.0, MUTED, false);
         }
+        g.ui = false; // the log is easier to read in the monospace font
         let top = y + 34.0 * u;
         let line_h = 18.0 * u;
         let n = (((h - top) / line_h).floor().max(1.0)) as usize;

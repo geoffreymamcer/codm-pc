@@ -35,24 +35,23 @@ pub struct Gfx {
     pub r: *mut SDL_Renderer,
     pub video: Option<VideoTexture>,
     font: Option<fontdue::Font>,
-    text: HashMap<(String, u32, Rgba), TextTex>,
+    ui_font: Option<fontdue::Font>,
+    /// Draw text with the UI font (home screen) instead of the monospace one.
+    pub ui: bool,
+    text: HashMap<(String, u32, Rgba, bool), TextTex>,
     frame: u64,
     pub scale: f32, // UI scale for high-DPI screens
 }
 
-fn load_font() -> Option<fontdue::Font> {
+fn load_font(windows: &[&str], others: &[&str]) -> Option<fontdue::Font> {
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
     if let Some(windir) = std::env::var_os("WINDIR") {
         let fonts = std::path::Path::new(&windir).join("Fonts");
-        for f in ["consolab.ttf", "consola.ttf", "segoeuib.ttf", "arial.ttf"] {
+        for f in windows {
             candidates.push(fonts.join(f));
         }
     }
-    for f in [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/System/Library/Fonts/Menlo.ttc",
-    ] {
+    for f in others {
         candidates.push(f.into());
     }
     for c in candidates {
@@ -69,7 +68,12 @@ fn load_font() -> Option<fontdue::Font> {
 impl Gfx {
     pub fn new(r: *mut SDL_Renderer) -> Gfx {
         unsafe { SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND) };
-        Gfx { r, video: None, font: load_font(), text: HashMap::new(), frame: 0, scale: 1.0 }
+        let font = load_font(
+            &["consolab.ttf", "consola.ttf", "segoeuib.ttf", "arial.ttf"],
+            &["/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"],
+        );
+        let ui_font = load_font(&["segoeui.ttf", "arial.ttf"], &["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]);
+        Gfx { r, video: None, font, ui_font, ui: false, text: HashMap::new(), frame: 0, scale: 1.0 }
     }
 
     pub fn output_size(&self) -> (f32, f32) {
@@ -228,12 +232,12 @@ impl Gfx {
     }
 
     fn text_texture(&mut self, s: &str, px: u32, color: Rgba) -> Option<(*mut SDL_Texture, f32, f32)> {
-        let key = (s.to_string(), px, color);
+        let key = (s.to_string(), px, color, self.ui);
         if let Some(t) = self.text.get_mut(&key) {
             t.used = self.frame;
             return Some((t.tex, t.w, t.h));
         }
-        let font = self.font.as_ref()?;
+        let font = if self.ui { self.ui_font.as_ref().or(self.font.as_ref()) } else { self.font.as_ref() }?;
         let size = px as f32;
         let lm = font.horizontal_line_metrics(size)?;
         let ascent = lm.ascent.ceil();
