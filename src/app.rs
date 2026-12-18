@@ -13,6 +13,8 @@ use crate::adb::{Adb, find_adb};
 use crate::audio::AudioPlayer;
 use crate::config::{self, Config};
 use crate::gfx::{Gfx, Rgba};
+use crate::hid::HidBridge;
+use crate::home::{self, Home};
 use crate::keymap::{self, Keymap};
 use crate::keys;
 use crate::log;
@@ -29,6 +31,12 @@ const HELP_LINES: [&str; 4] = [
     "F5/F6 look speed -/+   F7 next profile   F8 phone screen off/on",
     "F11 fullscreen   Esc / right click (menu mode) = Back",
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Home,
+    Session,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -57,7 +65,16 @@ pub struct App {
     phone: Option<Phone>,
     connecting: Option<Receiver<Result<Phone, String>>>,
     status: Arc<Mutex<String>>,
-    retry_at: Option<Instant>,
+    screen: Screen,
+    home: Home,
+    adb: Option<Adb>,
+    wifi: Option<Receiver<Result<String, String>>>,
+    hid: Option<HidBridge>,
+    hid_rest: (f64, f64),
+    /// From the app watcher: the app in front on the phone, and a profile
+    /// linked to it that should be switched to.
+    watch: Arc<Mutex<(String, Option<PathBuf>)>>,
+    mouse: (f32, f32),
     audio: Option<Arc<AudioPlayer>>,
     wake_type: u32,
     mode: Mode,
@@ -81,10 +98,10 @@ pub struct App {
     quit: bool,
 }
 
-fn connect(cfg: &Config, status: &Mutex<String>, wake: Arc<Wake>, audio: Option<Arc<AudioPlayer>>) -> Result<Phone, String> {
+fn connect(cfg: &Config, adb: Adb, status: &Mutex<String>, wake: Arc<Wake>, audio: Option<Arc<AudioPlayer>>) -> Result<Phone, String> {
     let set = |s: &str| *status.lock().unwrap() = s.to_string();
-    set("Looking for your phone...");
-    let mut adb = Adb::new(find_adb(&cfg.adb)?);
+    set("Connecting to your phone...");
+    let mut adb = adb;
     adb.pick_device(&cfg.serial)?;
     set(&format!("Starting mirror on {} ...", adb.serial));
     let wifi = adb.serial.contains(':');
@@ -160,8 +177,13 @@ impl App {
             None
         };
         let wake_type = unsafe { SDL_RegisterEvents(1) };
-        let mut gfx = Gfx::new(renderer);
-        gfx.scale = unsafe { SDL_GetWindowDisplayScale(window) }.max(1.0);
+        let gfx = Gfx::new(renderer);
+        let home = Home::new();
+        let (adb, adb_err) = match find_adb(&cfg.adb) {
+            Ok(p) => (Some(Adb::new(p)), String::new()),
+            Err(e) => (None, e),
+        };
+        home.start_scanning(adb.clone(), adb_err, cfg.serial.clone());
         let now = Instant::now();
         App {
             window,
@@ -172,7 +194,14 @@ impl App {
             phone: None,
             connecting: None,
             status: Arc::new(Mutex::new(String::new())),
-            retry_at: Some(now),
+            screen: Screen::Home,
+            home,
+            adb,
+            wifi: None,
+            hid: None,
+            hid_rest: (0.0, 0.0),
+            watch: Arc::new(Mutex::new((String::new(), None))),
+            mouse: (0.0, 0.0),
             audio,
             wake_type,
             mode: Mode::Menu,
@@ -246,9 +275,24 @@ impl App {
         self.mapper.out.clear();
     }
 
+    fn flush_hid(&mut self) {
+        if let Some(h) = self.hid.as_mut() {
+            let msgs = std::mem::take(&mut h.out);
+            if let Some(p) = self.phone.as_ref() {
+                for m in &msgs {
+                    p.send_raw(m);
+                }
+            }
+        }
+    }
+
     fn set_mode(&mut self, mode: Mode) {
         self.mapper.release_all();
         self.send_touches();
+        if let Some(h) = self.hid.as_mut() {
+            h.release_all();
+        }
+        self.flush_hid();
         self.held_scancodes.clear();
         if self.passthrough_down {
             if let Some(p) = self.phone.as_ref() {
@@ -263,6 +307,9 @@ impl App {
         }
         unsafe { SDL_SetWindowRelativeMouseMode(self.window, game) };
         match mode {
+            Mode::Game if self.hid.is_some() => {
+                self.say("PHONE KEYMAPPER: mouse and keyboard go to the phone. F12 = mouse back", 3.0)
+            }
             Mode::Game => self.say("GAME MODE - press ` to free the mouse", 2.5),
             Mode::Menu => self.say("Menu mode - mouse clicks are taps", 2.5),
         }
@@ -309,6 +356,20 @@ impl App {
 
     /// Keys that work in every mode. Returns true if used.
     fn global_key(&mut self, name: &str, sc: SDL_Scancode) -> bool {
+        if self.hid.is_some() {
+            // phone keymapper: every key goes to the phone, except F12
+            if self.mode == Mode::Game {
+                if sc == SDL_SCANCODE_F12 {
+                    self.set_mode(Mode::Menu);
+                    return true;
+                }
+                return false;
+            }
+            if sc == SDL_SCANCODE_F12 || name == "`" {
+                self.set_mode(Mode::Game);
+                return true;
+            }
+        }
         if name == self.mapper.km.toggle_key {
             if self.phone.is_some() {
                 self.set_mode(if self.mode == Mode::Game { Mode::Menu } else { Mode::Game });
@@ -358,15 +419,63 @@ impl App {
             return;
         }
         let ty = SDL_EventType(ty);
+        if ty == SDL_EVENT_MOUSE_MOTION {
+            let m = unsafe { ev.motion };
+            self.mouse = self.to_pixels(m.x, m.y);
+        }
+        if self.screen == Screen::Home {
+            match ty {
+                SDL_EVENT_QUIT => self.quit = true,
+                SDL_EVENT_MOUSE_BUTTON_DOWN => {
+                    let b = unsafe { ev.button };
+                    let (x, y) = self.to_pixels(b.x, b.y);
+                    if b.button == 1 {
+                        if let Some(a) = self.home.click(x, y) {
+                            self.home_action(a);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.mode == Mode::Game && self.hid.is_some() {
+            let h = self.hid.as_mut().unwrap();
+            match ty {
+                SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => {
+                    let k = unsafe { ev.key };
+                    if k.scancode == SDL_SCANCODE_F12 && k.down {
+                        self.set_mode(Mode::Menu);
+                    } else if !k.repeat {
+                        h.key(k.scancode.0, k.down);
+                    }
+                }
+                SDL_EVENT_MOUSE_MOTION => {
+                    let m = unsafe { ev.motion };
+                    motion.0 += m.xrel as f64;
+                    motion.1 += m.yrel as f64;
+                }
+                SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => {
+                    let b = unsafe { ev.button };
+                    h.mouse_button(b.button, b.down);
+                }
+                SDL_EVENT_MOUSE_WHEEL => {
+                    let w = unsafe { ev.wheel };
+                    h.wheel(w.integer_y, w.integer_x);
+                }
+                SDL_EVENT_QUIT => self.quit = true,
+                SDL_EVENT_WINDOW_FOCUS_LOST => self.set_mode(Mode::Menu),
+                _ => {}
+            }
+            self.flush_hid();
+            return;
+        }
         match ty {
             SDL_EVENT_QUIT => self.quit = true,
             SDL_EVENT_WINDOW_FOCUS_LOST => {
                 if self.mode == Mode::Game {
                     self.set_mode(Mode::Menu);
                 }
-            }
-            SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED => {
-                self.gfx.scale = unsafe { SDL_GetWindowDisplayScale(self.window) }.max(1.0);
             }
             SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => {
                 let k = unsafe { ev.key };
@@ -633,34 +742,149 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------ home
+
+    fn home_size(&self) -> (i32, i32) {
+        unsafe {
+            let display = SDL_GetDisplayForWindow(self.window);
+            let mut b: SDL_Rect = std::mem::zeroed();
+            SDL_GetDisplayUsableBounds(display, &mut b);
+            let density = SDL_GetWindowPixelDensity(self.window).max(0.1);
+            let scale = SDL_GetDisplayContentScale(display).max(1.0);
+            // 900x740 at 100%, bigger on high-DPI screens, but always fits
+            let w = (900.0 * scale / density).min(b.w as f32 * 0.95);
+            let h = (740.0 * scale / density).min(b.h as f32 * 0.95);
+            (w as i32, h as i32)
+        }
+    }
+
+    fn show_home(&mut self) {
+        self.screen = Screen::Home;
+        self.home.paused.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (w, h) = self.home_size();
+        unsafe {
+            SDL_SetWindowRelativeMouseMode(self.window, false);
+            if SDL_GetWindowFlags(self.window).0 & SDL_WINDOW_FULLSCREEN.0 != 0 {
+                SDL_SetWindowFullscreen(self.window, false);
+            }
+            let t = std::ffi::CString::new(format!("CODM PC {}", crate::VERSION)).unwrap();
+            SDL_SetWindowTitle(self.window, t.as_ptr());
+            SDL_SetWindowSize(self.window, w, h);
+            SDL_SetWindowPosition(self.window, SDL_WINDOWPOS_CENTERED_MASK as i32, SDL_WINDOWPOS_CENTERED_MASK as i32);
+        }
+    }
+
+    fn update_scale(&mut self) {
+        // UI scale: 1 at 1080p-ish 100%, like the Python version
+        let scale = unsafe { SDL_GetDisplayContentScale(SDL_GetDisplayForWindow(self.window)) };
+        self.gfx.scale = scale.max(1.0);
+    }
+
+    fn home_action(&mut self, a: home::Action) {
+        let busy = !self.home.busy.lock().unwrap().is_empty();
+        match a {
+            home::Action::Play | home::Action::EditLayout if !busy => self.start_connecting(),
+            home::Action::Wifi if !busy => self.start_wifi(),
+            home::Action::OpenFolder => {
+                let dir = crate::paths::data_dir();
+                let opener = if cfg!(windows) { "explorer" } else { "xdg-open" };
+                if let Err(e) = std::process::Command::new(opener).arg(dir).spawn() {
+                    log!("Settings folder: {} ({e})", dir.display());
+                }
+            }
+            home::Action::Update => {}
+            home::Action::Setting(key) if !busy => {
+                home::cycle(&mut self.cfg, key);
+                if key == "keymap" {
+                    self.keymap_path = self.cfg.keymap_path();
+                    if let Ok(km) = keymap::load(&self.keymap_path) {
+                        self.mapper.set_keymap(km);
+                        self.mapper.out.clear();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn start_wifi(&mut self) {
+        let Some(mut adb) = self.adb.clone() else { return };
+        self.home.error.clear();
+        *self.home.busy.lock().unwrap() = "Setting up Wi-Fi (keep the USB cable in)...".into();
+        let (tx, rx) = channel();
+        let wake = Wake(self.wake_type);
+        std::thread::spawn(move || {
+            let _ = tx.send(home::setup_wifi(&mut adb));
+            wake.push();
+        });
+        self.wifi = Some(rx);
+    }
+
+    fn poll_wifi(&mut self) {
+        let Some(rx) = self.wifi.as_ref() else { return };
+        let Ok(res) = rx.try_recv() else { return };
+        self.wifi = None;
+        self.home.busy.lock().unwrap().clear();
+        match res {
+            Ok(addr) => {
+                log!("Wi-Fi ready: {addr}. You can unplug the cable.");
+                self.cfg.serial = addr;
+                config::save(&self.cfg);
+            }
+            Err(e) => self.home.error = e,
+        }
+    }
+
     // ------------------------------------------------------------ session
 
     fn start_connecting(&mut self) {
+        let Some(adb) = self.adb.clone() else { return };
+        self.home.error.clear();
+        self.home.paused.store(true, std::sync::atomic::Ordering::SeqCst);
+        // pick the phone the home screen sees, preferring the saved one
+        let ready: Vec<String> = self
+            .home
+            .scan
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .filter(|d| d.state == "device")
+            .map(|d| d.serial.clone())
+            .collect();
+        let mut cfg = self.cfg.clone();
+        if !ready.contains(&cfg.serial) {
+            cfg.serial = ready.first().cloned().unwrap_or_default();
+        }
         let (tx, rx) = channel();
-        let cfg = self.cfg.clone();
-        let status = self.status.clone();
+        let status = self.home.busy.clone();
         let wake = Arc::new(Wake(self.wake_type));
         let audio = self.audio.clone();
         std::thread::spawn(move || {
-            let res = connect(&cfg, &status, wake.clone(), audio);
+            let res = connect(&cfg, adb, &status, wake.clone(), audio);
             let _ = tx.send(res);
             wake.push();
         });
         self.connecting = Some(rx);
-        self.retry_at = None;
     }
 
     fn poll_connecting(&mut self) {
         let Some(rx) = self.connecting.as_ref() else { return };
         let Ok(res) = rx.try_recv() else { return };
         self.connecting = None;
+        self.home.busy.lock().unwrap().clear();
         match res {
             Ok(p) => {
                 self.phone = Some(p);
+                self.screen = Screen::Session;
+                self.mode = Mode::Menu;
+                self.show_help = true;
                 self.mapper.release_all();
                 self.mapper.out.clear();
                 self.screen_on = true;
+                self.lat = None;
                 self.fit_window();
+                self.start_app_watcher();
                 if self.cfg.screen_off_on_start {
                     self.screen_on = false;
                     if let Some(p) = self.phone.as_ref() {
@@ -668,17 +892,71 @@ impl App {
                     }
                 }
                 if self.cfg.phone_keymapper {
-                    self.say("Phone keymapper mode comes in a later test build; using the PC keymap", 5.0);
+                    let mut h = HidBridge::default();
+                    h.create();
+                    self.hid = Some(h);
+                    self.flush_hid();
+                    self.say("Phone keymapper mode: press ` to send mouse and keyboard to the phone", 6.0);
                 } else {
                     self.say("Menu mode. Open a match, then press ` for game mode.", 5.0);
                 }
             }
             Err(e) => {
-                log!("Connect failed: {e}");
-                *self.status.lock().unwrap() = e;
-                self.retry_at = Some(Instant::now() + Duration::from_secs(3));
+                log!("ERROR: {e}");
+                self.home.error = e;
+                self.home.paused.store(false, std::sync::atomic::Ordering::SeqCst);
             }
         }
+    }
+
+    /// Every 2 s: which app is in front on the phone? Switch to the profile
+    /// linked to it.
+    fn start_app_watcher(&mut self) {
+        let Some(p) = self.phone.as_ref() else { return };
+        let adb = p.adb.clone();
+        let shared = p.shared.clone();
+        let watch = self.watch.clone();
+        *watch.lock().unwrap() = (String::new(), None);
+        std::thread::spawn(move || {
+            let mut last = String::new();
+            while shared.is_alive() {
+                let out = adb
+                    .run_opts(
+                        &["shell", "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'"],
+                        false,
+                        Duration::from_secs(5),
+                        true,
+                    )
+                    .unwrap_or_default();
+                if let Some(pkg) = home::focused_package(&out) {
+                    let mut w = watch.lock().unwrap();
+                    w.0 = pkg.clone();
+                    if pkg != last {
+                        last = pkg.clone();
+                        for f in keymap::profiles() {
+                            let apps = std::fs::read_to_string(&f)
+                                .ok()
+                                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                                .and_then(|v| v.get("apps").cloned());
+                            let has = apps
+                                .as_ref()
+                                .and_then(|a| a.as_array())
+                                .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(pkg.as_str())));
+                            if has {
+                                w.1 = Some(f);
+                                break;
+                            }
+                        }
+                    }
+                }
+                for _ in 0..20 {
+                    if !shared.is_alive() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
     }
 
     fn end_session(&mut self) {
@@ -687,6 +965,11 @@ impl App {
         }
         self.mapper.release_all();
         self.send_touches();
+        if let Some(h) = self.hid.as_mut() {
+            h.destroy();
+        }
+        self.flush_hid();
+        self.hid = None;
         if let Some(p) = self.phone.take() {
             if !self.screen_on && p.shared.is_alive() {
                 p.set_screen_power(true);
@@ -695,7 +978,7 @@ impl App {
             let err = p.shared.error.lock().unwrap().clone();
             p.stop();
             if let Some(e) = err {
-                *self.status.lock().unwrap() = format!("Disconnected: {e}. Reconnecting...");
+                self.home.error = format!("Phone disconnected: {e}");
             }
         }
         self.gfx.video = None;
@@ -705,6 +988,8 @@ impl App {
     // ------------------------------------------------------------ main loop
 
     pub fn run(&mut self) {
+        self.update_scale();
+        self.show_home();
         let mut last_resync = Instant::now();
         let mut ev: SDL_Event = unsafe { std::mem::zeroed() };
         while !self.quit {
@@ -715,7 +1000,7 @@ impl App {
             } else if self.phone.is_some() {
                 8
             } else {
-                50
+                33
             };
             let mut motion = (0.0f64, 0.0f64);
             unsafe {
@@ -727,23 +1012,41 @@ impl App {
                 }
             }
             self.poll_connecting();
-            if self.phone.is_none() && self.connecting.is_none() {
-                if self.retry_at.is_some_and(|t| Instant::now() >= t) {
-                    self.start_connecting();
-                }
+            self.poll_wifi();
+            if self.screen == Screen::Home {
+                self.update_scale();
+                let mouse = self.mouse;
+                self.home.draw(&mut self.gfx, &self.cfg, mouse);
+                continue;
             }
             if self.phone.as_ref().is_some_and(|p| !p.shared.is_alive()) {
                 self.end_session();
-                self.retry_at = Some(Instant::now() + Duration::from_secs(2));
+                self.show_home();
+                continue;
             }
-            if self.phone.is_some() {
-                let vs = self.video_size();
-                if vs.0 != 0 && vs != self.window_video_size {
-                    self.fit_window();
+            let vs = self.video_size();
+            if vs.0 != 0 && vs != self.window_video_size {
+                self.fit_window();
+            }
+            let pending = self.watch.lock().unwrap().1.take();
+            if let Some(path) = pending {
+                if path != self.keymap_path {
+                    self.switch_profile(path);
                 }
             }
 
-            if self.mode == Mode::Game && self.phone.is_some() {
+            if self.mode == Mode::Game && self.hid.is_some() {
+                if motion != (0.0, 0.0) {
+                    // whole pixels only; keep the rest for next time
+                    let (x, y) = (motion.0 + self.hid_rest.0, motion.1 + self.hid_rest.1);
+                    let (ix, iy) = (x.trunc() as i32, y.trunc() as i32);
+                    self.hid_rest = (x - ix as f64, y - iy as f64);
+                    if let Some(h) = self.hid.as_mut() {
+                        h.mouse_move(ix, iy);
+                    }
+                    self.flush_hid();
+                }
+            } else if self.mode == Mode::Game {
                 let now = self.now();
                 let (vw, vh) = self.video_size();
                 self.mapper.set_size(vw, vh);

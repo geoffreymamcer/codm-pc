@@ -80,6 +80,13 @@ pub fn log_line(line: &str) {
     }
 }
 
+/// The last log lines (for the home screen).
+pub fn recent_logs(n: usize) -> Vec<String> {
+    let lines = LOG_LINES.lock().unwrap();
+    let keep: Vec<String> = lines.iter().filter(|l| !l.starts_with("[phone]")).cloned().collect();
+    keep[keep.len().saturating_sub(n)..].to_vec()
+}
+
 #[macro_export]
 macro_rules! log {
     ($($arg:tt)*) => { $crate::paths::log_line(&format!($($arg)*)) };

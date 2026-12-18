@@ -8,6 +8,8 @@ mod audio;
 mod config;
 mod decoder;
 mod gfx;
+mod hid;
+mod home;
 mod keymap;
 mod keys;
 mod mapper;

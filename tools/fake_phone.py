@@ -124,7 +124,7 @@ def fake_adb(argv):
     if args[:1] == ["-s"]:
         args = args[2:]
     if args[:1] == ["devices"]:
-        print("List of devices attached\nFAKE123\tdevice\n")
+        print("List of devices attached\nFAKE123\tdevice product:fake model:Fake_Phone device:fake\n")
     elif args[:1] == ["shell"] and "app_process" in args:
         run_server(args)
     elif args[:1] == ["shell"]:

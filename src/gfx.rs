@@ -179,6 +179,17 @@ impl Gfx {
         }
     }
 
+    /// Opaque rectangle with rounded corners.
+    pub fn round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgba) {
+        let r = r.min(w / 2.0).min(h / 2.0);
+        self.fill_rect(x + r, y, w - 2.0 * r, h, c);
+        self.fill_rect(x, y + r, r, h - 2.0 * r, c);
+        self.fill_rect(x + w - r, y + r, r, h - 2.0 * r, c);
+        for (cx, cy) in [(x + r, y + r), (x + w - r, y + r), (x + r, y + h - r), (x + w - r, y + h - r)] {
+            self.disc(cx, cy, r, c);
+        }
+    }
+
     pub fn circle(&mut self, cx: f32, cy: f32, radius: f32, thickness: f32, c: Rgba) {
         let n = ((radius * 0.8) as usize).clamp(16, 96);
         unsafe { SDL_SetRenderDrawColor(self.r, c.0, c.1, c.2, c.3) };
